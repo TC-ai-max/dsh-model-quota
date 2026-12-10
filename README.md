@@ -41,23 +41,23 @@
 
 ### 从 GitHub 安装
 
-仓库：`https://github.com/yb-zhai/dsh-model-quota`。仓库推送后，换机器或重装 DSH 都不必再拷目录，直接在插件页安装：
+仓库：`https://github.com/TC-ai-max/dsh-model-quota`。仓库推送后，换机器或重装 DSH 都不必再拷目录，直接在插件页安装：
 
 1. 侧栏 → **插件** → **添加插件** → **安装第三方插件**。
 2. 填 Git 地址，建议钉到完整 40 位 commit：
 
    ```
-   git+https://github.com/yb-zhai/dsh-model-quota.git#<commit>
+   git+https://github.com/TC-ai-max/dsh-model-quota.git#<commit>
    ```
 
-   也可用简写 `github:yb-zhai/dsh-model-quota#<commit>`。
+   也可用简写 `github:TC-ai-max/dsh-model-quota#<commit>`。
 3. 安装完成后选**立即启用**，重启 DSH 生效。升级时推新 commit，再按新 commit 重装。
 
 说明：
 
 - 从 Git 安装时 pnpm 克隆仓库并按 `files` 打包；本包没有构建步骤，装上即是可用的 bundle。
 - 同一 profile 内同名的包只能有一份。已经用 `link:` 装过本包的机器，要先在**插件**页卸载旧的，再用上面的地址安装。
-- 所在网络访问不了 `github.com` 时，安装对话框会提示「无法访问 GitHub」。此时可直接下载源码压缩包 `https://codeload.github.com/yb-zhai/dsh-model-quota/zip/refs/heads/main`，解压后按上面第 1～3 步改成安装本地目录。
+- 所在网络访问不了 `github.com` 时，安装对话框会提示「无法访问 GitHub」。此时可直接下载源码压缩包 `https://codeload.github.com/TC-ai-max/dsh-model-quota/zip/refs/heads/main`，解压后按上面第 1～3 步改成安装本地目录。
 
 ## 数据来源
 
@@ -129,4 +129,4 @@ icon.svg            插件图标
 
 ## English
 
-A DeepSeek Harness bundle plugin that shows connected-model balances and the current DeepSeek peak/off-peak pricing window (with countdown) in the sidebar footer, and appends each answer's cost plus cache-hit rate. Credentials stay in the Host process; the browser only receives numbers. Install from GitHub by pasting `git+https://github.com/yb-zhai/dsh-model-quota.git#<commit>` into **Plugins → Add plugin → Install third-party plugin**; see the Chinese install section above for the pinned-commit, linked-install, and blocked-network notes. See [docs/DETAIL.md](docs/DETAIL.md) (Chinese).
+A DeepSeek Harness bundle plugin that shows connected-model balances and the current DeepSeek peak/off-peak pricing window (with countdown) in the sidebar footer, and appends each answer's cost plus cache-hit rate. Credentials stay in the Host process; the browser only receives numbers. Install from GitHub by pasting `git+https://github.com/TC-ai-max/dsh-model-quota.git#<commit>` into **Plugins → Add plugin → Install third-party plugin**; see the Chinese install section above for the pinned-commit, linked-install, and blocked-network notes. See [docs/DETAIL.md](docs/DETAIL.md) (Chinese).

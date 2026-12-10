@@ -5,13 +5,13 @@
   "description": "Shows connected-model balances and the current DeepSeek peak/off-peak pricing window at the bottom-left of the DSH sidebar, and each answer's cost with its cache-hit rate.",
   "license": "MIT",
   "author": "yb-zhai",
-  "homepage": "https://github.com/yb-zhai/dsh-model-quota#readme",
+  "homepage": "https://github.com/TC-ai-max/dsh-model-quota#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/yb-zhai/dsh-model-quota.git"
+    "url": "git+https://github.com/TC-ai-max/dsh-model-quota.git"
   },
   "bugs": {
-    "url": "https://github.com/yb-zhai/dsh-model-quota/issues"
+    "url": "https://github.com/TC-ai-max/dsh-model-quota/issues"
   },
   "keywords": [
     "dsh",
