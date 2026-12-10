@@ -1,0 +1,855 @@
+/**
+ * Browser half of the model-quota bundle.
+ *
+ * Renders a compact balance pill in the sidebar footer. Clicking it opens an
+ * upward popover with per-provider wallets. Data comes from the same-origin
+ * Host route registered by index.js; credentials stay in the Host.
+ */
+
+window.__ModuleLoader__.load({
+  id: '@local/dsh-model-quota',
+  factory: (require) => {
+    const React = require('react')
+
+const NS = 'dsh-model-quota'
+
+const MESSAGES = {
+  zh: {
+    title: '模型额度',
+    remaining: '剩余可用',
+    account: 'DeepSeek 账户',
+    api: 'DeepSeek API',
+    pricingPeriod: 'DeepSeek 峰谷计价',
+    peak: '峰时',
+    offPeak: '谷时',
+    halfPrice: '5折',
+    peakShort: '峰',
+    offPeakShort: '谷',
+    nextSwitch: '距 {period} {time} 还有 {duration}',
+    noSwitch: '暂无切换',
+    peakRule: '周一至周五 09:00–12:00、14:00–18:00',
+    offPeakRule: '其余时间（周末、法定节假日全天）· 价格为峰时的 50%',
+    holidayCovered: '法定节假日日历：{year} 年',
+    holidayEstimate: '节假日日历未覆盖 {year} 年，按工作日估算',
+    beijingTime: '北京时间 {time}',
+    durationDays: '{days} 天 {hours} 小时',
+    durationHours: '{hours} 小时 {minutes} 分',
+    durationMinutes: '{minutes} 分 {seconds} 秒',
+    refresh: '刷新',
+    updated: '更新于 {time}',
+    auto: '每 {seconds} 秒刷新',
+    empty: '未检测到已连接的模型提供商',
+    balance: '余额',
+    bonus: '赠送',
+    low: '余额偏低',
+    signedOut: '未登录',
+    error: '读取失败',
+    loading: '读取中…',
+    close: '关闭',
+    costLabel: '费用',
+    hitLabel: '命中',
+    dash: '—',
+    answerCostLine: '本回答费用 {cost}',
+    answerCostUnknown: '费用不可用（该模型未配置价格）',
+    answerHitLine: '缓存命中 {percent}%（{hit} / 输入 {input} tokens，输出 {output} tokens）',
+    answerHitUnknown: '无缓存命中数据',
+    answerRouteLine: '计费时段：{period} · {model}',
+  },
+  en: {
+    title: 'Model quota',
+    remaining: 'Remaining',
+    account: 'DeepSeek account',
+    api: 'DeepSeek API',
+    pricingPeriod: 'DeepSeek pricing',
+    peak: 'Peak',
+    offPeak: 'Off-peak',
+    halfPrice: '50%',
+    peakShort: 'Peak',
+    offPeakShort: 'Off',
+    nextSwitch: '{period} at {time} in {duration}',
+    noSwitch: 'No switch',
+    peakRule: 'Mon–Fri 09:00–12:00, 14:00–18:00',
+    offPeakRule: 'All other hours (weekends and holidays all day) · 50% of peak',
+    holidayCovered: 'Holiday calendar: {year}',
+    holidayEstimate: 'Holiday calendar does not cover {year}; weekday estimate',
+    beijingTime: 'Beijing time {time}',
+    durationDays: '{days}d {hours}h',
+    durationHours: '{hours}h {minutes}m',
+    durationMinutes: '{minutes}m {seconds}s',
+    refresh: 'Refresh',
+    updated: 'Updated {time}',
+    auto: 'Every {seconds}s',
+    empty: 'No connected model provider',
+    balance: 'Balance',
+    bonus: 'Bonus',
+    low: 'Low balance',
+    signedOut: 'Signed out',
+    error: 'Unavailable',
+    loading: 'Loading…',
+    close: 'Close',
+    costLabel: 'Cost',
+    hitLabel: 'Hit',
+    dash: '—',
+    answerCostLine: 'This answer cost {cost}',
+    answerCostUnknown: 'Cost unavailable (no price for this model)',
+    answerHitLine: 'Cache hit {percent}% ({hit} / {input} input tokens, {output} output tokens)',
+    answerHitUnknown: 'No cache-hit data',
+    answerRouteLine: 'Billing window: {period} · {model}',
+  },
+}
+
+const CSS = `
+.mq-scope{font-family:inherit;line-height:1.3;width:100%;min-width:0;flex:1 1 auto}
+.mq-pill{display:flex;align-items:center;gap:8px;width:100%;min-height:38px;padding:0 10px;border:1px solid transparent;border-radius:9px;background:transparent;color:var(--dsw-alias-label-primary);cursor:pointer;text-align:left;transition:background .15s ease,border-color .15s ease}
+.mq-pill:hover{background:var(--dsw-alias-interactive-bg-hover)}
+.mq-pill:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#4d6bfe);outline-offset:1px}
+.mq-dot{flex:none;width:7px;height:7px;border-radius:50%;background:var(--dsw-alias-state-success-primary,#22c55e)}
+.mq-dot-low{background:var(--dsw-alias-state-warn-primary,#f59e0b)}
+.mq-dot-error{background:var(--dsw-alias-state-error-primary,#ef4444)}
+.mq-text{display:flex;flex-direction:row;align-items:center;gap:7px;min-width:0;flex:1}
+.mq-caption{font-size:11px;line-height:1.2;color:var(--dsw-alias-label-tertiary);letter-spacing:.02em;white-space:nowrap}
+.mq-amount{font-size:13px;font-weight:600;line-height:1.25;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mq-low-text{color:var(--dsw-alias-state-warn-primary,#f59e0b)}
+.mq-badge{flex:none;font-size:10px;font-weight:600;color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-interactive-bg-hover);border-radius:999px;padding:1px 5px}
+.mq-phase{flex:none;font-size:9px;font-weight:600;line-height:1.6;padding:1px 5px;border-radius:4px;background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary);white-space:nowrap}
+.mq-phase-peak{color:var(--dsw-alias-state-warn-primary,#f59e0b)}
+.mq-phase-off{color:var(--dsw-alias-state-success-primary,#22c55e)}
+.mq-phase-lg{font-size:10px;padding:2px 7px}
+.mq-chevron{flex:none;font-size:9px;line-height:1;color:var(--dsw-alias-label-tertiary)}
+.mq-pill-rail{width:36px;height:36px;min-height:36px;padding:0;margin:0 auto;justify-content:center;border-radius:10px;position:relative}
+.mq-rail-amount{font-size:10px;font-weight:600;line-height:1;font-variant-numeric:tabular-nums;letter-spacing:-.02em;max-width:34px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mq-rail-phase{position:absolute;top:3px;right:3px;font-size:8px;line-height:1;font-weight:700}
+.mq-panel{position:fixed;z-index:1000;box-sizing:border-box;background:var(--dsw-alias-bg-layer-1,#fff);border:1px solid var(--dsw-alias-border-l2,rgba(0,0,0,.1));border-radius:14px;box-shadow:0 18px 44px rgba(0,0,0,.18),0 2px 8px rgba(0,0,0,.08);padding:14px;color:var(--dsw-alias-label-primary);max-height:min(72vh,600px);overflow:auto;outline:none}
+.mq-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px}
+.mq-head-title{font-size:13px;font-weight:600}
+.mq-refresh{border:0;background:transparent;color:var(--dsw-alias-label-secondary);font-size:15px;line-height:1;padding:4px 7px;border-radius:7px;cursor:pointer}
+.mq-refresh:hover{background:var(--dsw-alias-interactive-bg-hover)}
+.mq-refresh:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#4d6bfe);outline-offset:1px}
+.mq-spin{animation:mq-spin .8s linear infinite}
+@keyframes mq-spin{to{transform:rotate(360deg)}}
+.mq-pricing{padding:3px 0 10px;border-bottom:1px solid var(--dsw-alias-border-l2,rgba(0,0,0,.08))}
+.mq-pricing-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.mq-pricing-caption{font-size:11px;color:var(--dsw-alias-label-tertiary)}
+.mq-pricing-line{margin-top:4px;font-size:11px;line-height:1.45;color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums}
+.mq-rule{margin-top:3px;font-size:10px;line-height:1.5;color:var(--dsw-alias-label-tertiary)}
+.mq-rule strong{font-weight:600;color:var(--dsw-alias-label-secondary)}
+.mq-rule-muted{margin-top:4px;font-size:9px;line-height:1.4;color:var(--dsw-alias-label-tertiary);opacity:.85}
+.mq-provider{padding:9px 0}
+.mq-provider + .mq-provider{border-top:1px solid var(--dsw-alias-border-l2,rgba(0,0,0,.08))}
+.mq-provider-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.mq-provider-name{font-size:11px;font-weight:600;color:var(--dsw-alias-label-secondary);letter-spacing:.01em}
+.mq-tag{font-size:9px;line-height:1.4;padding:1px 5px;border-radius:4px;background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-tertiary)}
+.mq-tag-error{color:var(--dsw-alias-state-error-primary,#ef4444)}
+.mq-wallet{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin-top:3px}
+.mq-wallet-amount{font-size:19px;font-weight:650;font-variant-numeric:tabular-nums;letter-spacing:-.01em}
+.mq-wallet-sub{font-size:10px;color:var(--dsw-alias-label-tertiary);margin-top:1px}
+.mq-note{font-size:11px;line-height:1.5;color:var(--dsw-alias-label-tertiary);padding:6px 0 2px}
+.mq-note-error{color:var(--dsw-alias-state-error-primary,#ef4444)}
+.mq-alert{display:flex;align-items:center;gap:6px;margin-top:8px;padding:2px 0 0;font-size:10px;color:var(--dsw-alias-state-warn-primary,#f59e0b)}
+.mq-foot{display:flex;justify-content:space-between;gap:10px;margin-top:10px;padding-top:8px;border-top:1px solid var(--dsw-alias-border-l2,rgba(0,0,0,.08));font-size:10px;color:var(--dsw-alias-label-tertiary)}
+@media (prefers-reduced-motion:reduce){.mq-pill,.mq-refresh{transition:none}.mq-spin{animation:none}}
+`
+
+function formatMoney(value, currency) {
+  const number = Number(value)
+  const symbol = currency === 'USD' ? '$' : currency === 'CNY' ? '¥' : ''
+  if (!Number.isFinite(number)) return symbol + String(value ?? '--')
+  const abs = Math.abs(number)
+  const digits = abs > 0 && abs < 0.01 ? 4 : 2
+  let text = abs.toFixed(digits)
+  if (digits === 2) text = text.replace(/\.00$/, '').replace(/(\.\d)0$/, '$1')
+  else text = text.replace(/0+$/, '').replace(/\.$/, '')
+  const parts = text.split('.')
+  parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+  text = parts.filter((part, index) => index === 0 || part.length > 0).join('.')
+  return (number < 0 ? '-' : '') + symbol + text
+}
+
+/*
+ * Per-answer cost and cache-hit share.
+ *
+ * Prices are DeepSeek list prices in CNY per million tokens at peak hours,
+ * from the official Models & Pricing page (checked 2026-12-08); off-peak bills
+ * at 50% of peak. The Host route publishes the effective table, so a profile
+ * can override it without touching this bundle; the values here only cover the
+ * window before the first successful poll.
+ */
+const FALLBACK_PRICING = {
+  currency: 'CNY',
+  offPeakDiscount: 0.5,
+  models: {
+    'deepseek-flash': { cacheHit: 0.04, cacheMiss: 2, output: 8 },
+    'deepseek-v4-pro': { cacheHit: 0.3, cacheMiss: 9, output: 27 },
+  },
+}
+const MODEL_ALIASES = {
+  'deepseek-v4-flash': 'deepseek-flash',
+  'deepseek-v4-flash-vision-exp': 'deepseek-flash',
+  'deepseek-v4-pro-0813': 'deepseek-v4-pro',
+}
+const ANSWER_CSS = `
+.mq-answer{display:flex;align-items:center;gap:5px;min-width:0;margin-bottom:-10px;font-size:10px;line-height:1.4;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums}
+.mq-answer-label{opacity:.72}
+.mq-answer-value{font-weight:600;color:var(--dsw-alias-label-secondary)}
+.mq-answer-sep{opacity:.45}
+`
+
+let pricingCache = FALLBACK_PRICING
+let pricingSettled = false
+let pricingRequest = null
+
+function normalizePricing(raw) {
+  if (raw === null || typeof raw !== 'object') return FALLBACK_PRICING
+  const models = { ...FALLBACK_PRICING.models }
+  const source = raw.models !== null && typeof raw.models === 'object' ? raw.models : {}
+  for (const [id, entry] of Object.entries(source)) {
+    if (entry === null || typeof entry !== 'object') continue
+    const cacheHit = Number(entry.cacheHit)
+    const cacheMiss = Number(entry.cacheMiss)
+    const output = Number(entry.output)
+    if (![cacheHit, cacheMiss, output].every((price) => Number.isFinite(price) && price >= 0)) continue
+    models[id] = { cacheHit, cacheMiss, output }
+  }
+  const discount = Number(raw.offPeakDiscount)
+  return {
+    currency: raw.currency === 'USD' ? 'USD' : 'CNY',
+    offPeakDiscount: Number.isFinite(discount) && discount > 0 && discount <= 1 ? discount : 0.5,
+    models,
+  }
+}
+
+/** Read the Host price table once per page, keeping the fallback on failure. */
+function loadPricing() {
+  if (pricingSettled) return Promise.resolve(pricingCache)
+  if (pricingRequest !== null) return pricingRequest
+  pricingRequest = fetch('/dsh-model-quota/status', {
+    headers: { 'x-dsh-model-quota': '1', accept: 'application/json' },
+    cache: 'no-store',
+  })
+    .then((response) => (response.ok ? response.json() : null))
+    .then((body) => {
+      pricingCache = normalizePricing(body?.pricing)
+      pricingSettled = true
+      return pricingCache
+    })
+    .catch(() => pricingCache)
+    .finally(() => { pricingRequest = null })
+  return pricingRequest
+}
+
+function priceFor(pricing, model) {
+  if (typeof model !== 'string' || model.length === 0) return null
+  const key = MODEL_ALIASES[model] ?? model
+  if (pricing.models[key] !== undefined) return pricing.models[key]
+  if (pricing.models[model] !== undefined) return pricing.models[model]
+  const prefix = Object.keys(pricing.models).find((id) => key.startsWith(id + '-'))
+  return prefix === undefined ? null : pricing.models[prefix]
+}
+
+/** Price one Turn's token buckets at the billing window the answer landed in. */
+function costOf(usage, model, atMs, pricing) {
+  const price = priceFor(pricing, model)
+  if (price === null) return null
+  const hit = Number(usage.cacheReadTokens ?? 0)
+  const miss = Number(usage.uncachedInputTokens ?? 0) + Number(usage.cacheWriteTokens ?? 0)
+  const output = Number(usage.outputTokens ?? 0)
+  if (![hit, miss, output].every((value) => Number.isFinite(value) && value >= 0)) return null
+  const factor = isPeakAt(atMs) ? 1 : pricing.offPeakDiscount
+  const amount = ((hit * price.cacheHit) + (miss * price.cacheMiss) + (output * price.output)) * factor / 1_000_000
+  return { amount, currency: pricing.currency }
+}
+
+function formatCost(amount, currency) {
+  const symbol = currency === 'USD' ? '$' : '¥'
+  if (!Number.isFinite(amount)) return symbol + '—'
+  if (amount === 0) return symbol + '0'
+  const abs = Math.abs(amount)
+  const digits = abs < 0.0001 ? 7 : abs < 0.001 ? 6 : abs < 0.01 ? 5 : abs < 0.1 ? 4 : abs < 10 ? 3 : 2
+  let text = abs.toFixed(digits)
+  if (text.includes('.')) text = text.replace(/0+$/, '').replace(/\.$/, '')
+  const parts = text.split('.')
+  parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+  return (amount < 0 ? '-' : '') + symbol + parts.join('.')
+}
+
+function countText(value) {
+  const number = Number(value)
+  if (!Number.isFinite(number)) return '—'
+  return String(Math.round(number)).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+}
+
+/** Share of prompt tokens served from cache, or null when the provider omits it. */
+function hitShare(usage) {
+  const hit = Number(usage.cacheReadTokens)
+  if (!Number.isFinite(hit)) return null
+  const total = Number(usage.totalTokens)
+  const output = Number(usage.outputTokens ?? 0)
+  let prompt = Number.isFinite(total) ? total - output : 0
+  if (!(prompt > 0)) {
+    const miss = Number(usage.uncachedInputTokens ?? 0) + Number(usage.cacheWriteTokens ?? 0)
+    prompt = hit + (Number.isFinite(miss) ? miss : 0)
+  }
+  if (prompt <= 0) return null
+  return Math.round((hit / prompt) * 1000) / 10
+}
+
+/** Fold one Turn's provider usage into a value-stable selector key. */
+function turnUsageKey(snapshot, turn) {
+  if (snapshot === null || snapshot === undefined) return ''
+  const keys = snapshot.locations?.getTurn(turn) ?? []
+  let found = 0
+  let time = 0
+  let tailData = null
+  let steps = 0
+  let stepUncached = 0
+  let stepHit = 0
+  let stepWrite = 0
+  let stepOutput = 0
+  let stepTotal = 0
+  const models = []
+  for (let index = 0; index < keys.length; index += 1) {
+    const node = snapshot.nodes.get(keys[index])
+    if (node === null || node === undefined) continue
+    if (node.kind === 'turn-tail') {
+      if (node.data !== null && node.data !== undefined && node.data.turn === turn) {
+        found = 1
+        time = Math.round(Number(node.data.time) || 0)
+        tailData = node.data
+      }
+      continue
+    }
+    if (node.kind !== 'assistant-step') continue
+    const usage = node.data?.usage
+    if (usage !== null && usage !== undefined && typeof usage === 'object') {
+      steps += 1
+      stepUncached += Number(usage.inputTokens) || 0
+      stepHit += Number(usage.cacheReadTokens) || 0
+      stepWrite += Number(usage.cacheWriteTokens) || 0
+      stepOutput += Number(usage.outputTokens) || 0
+      stepTotal += Number(usage.totalTokens) || 0
+    }
+    const finalNode = node.data?.finalNode
+    const route = finalNode?.providerMetadata ?? finalNode?.requestConfig
+    const routeModel = route === null || route === undefined ? '' : String(route.model ?? '')
+    if (routeModel.length > 0 && !models.includes(routeModel)) models.push(routeModel)
+  }
+  const turnUsage = tailData === null || tailData === undefined ? undefined : tailData.tokenUsage
+  let source = 'none'
+  let uncached = 0
+  let hit = 0
+  let write = 0
+  let output = 0
+  let total = 0
+  if (turnUsage !== null && turnUsage !== undefined) {
+    source = 'turn'
+    uncached = Number(turnUsage.uncachedInputTokens) || 0
+    hit = Number(turnUsage.cacheReadTokens) || 0
+    write = Number(turnUsage.cacheWriteTokens) || 0
+    output = Number(turnUsage.outputTokens) || 0
+    total = Number(turnUsage.totalTokens) || 0
+    for (const route of Array.isArray(turnUsage.routes) ? turnUsage.routes : []) {
+      const routeModel = String(route?.model ?? '')
+      if (routeModel.length > 0 && !models.includes(routeModel)) models.push(routeModel)
+    }
+  } else if (steps > 0) {
+    source = 'steps'
+    uncached = stepUncached
+    hit = stepHit
+    write = stepWrite
+    output = stepOutput
+    total = stepTotal
+  }
+  return [found, time, source, uncached, hit, write, output, total, models.join(';')].join('~')
+}
+
+/** One compact footer row above a completed answer: cost and cache-hit share. */
+function TurnCostRow(props) {
+  const translate = typeof props.t === 'function' ? props.t : (key) => key
+  const t = (key, params) => {
+    const template = translate(key)
+    if (typeof template !== 'string' || params === undefined) return template
+    return template.replace(/\{(\w+)\}/g, (match, name) => (name in params ? String(params[name]) : match))
+  }
+  // The turnTail slot hands over a TurnLocation object, not a bare number.
+  // Key every lookup by the numeric turn it carries, or the snapshot index
+  // answers with an empty list and the row falls back to a dash.
+  const owner = props.turn
+  const turn = owner !== null && typeof owner === 'object' ? owner.turn : owner
+  const useChat = typeof props.useChat === 'function' ? props.useChat : null
+  const [pricing, setPricing] = React.useState(pricingCache)
+  let key = ''
+  let failure = null
+  if (useChat !== null) {
+    try {
+      key = useChat((snapshot) => turnUsageKey(snapshot, turn))
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error)
+    }
+  }
+  React.useEffect(() => {
+    let alive = true
+    loadPricing().then((value) => { if (alive && value !== pricingCache) setPricing(value) })
+    return () => { alive = false }
+  }, [])
+  React.useEffect(() => {
+    if (document.querySelector('style[data-dsh-model-quota-answer]') !== null) return undefined
+    const style = document.createElement('style')
+    style.setAttribute('data-dsh-model-quota-answer', '')
+    style.textContent = ANSWER_CSS
+    document.head.appendChild(style)
+    return undefined
+  }, [])
+  const parts = typeof key === 'string' && key.length > 0 ? key.split('~') : []
+  const found = Number(parts[0]) === 1
+  const atMs = Number(parts[1]) || 0
+  const source = parts[2] ?? 'none'
+  const usage = {
+    uncachedInputTokens: Number(parts[3]) || 0,
+    cacheReadTokens: Number(parts[4]) || 0,
+    cacheWriteTokens: Number(parts[5]) || 0,
+    outputTokens: Number(parts[6]) || 0,
+    totalTokens: Number(parts[7]) || 0,
+  }
+  const modelList = (parts[8] ?? '').split(';').filter((entry) => entry.length > 0)
+  const hasUsage = source !== 'none'
+  let model = null
+  for (let index = modelList.length - 1; index >= 0; index -= 1) {
+    if (priceFor(pricing, modelList[index]) !== null) { model = modelList[index]; break }
+  }
+  if (model === null && modelList.length > 0) model = modelList[modelList.length - 1]
+  const cost = hasUsage ? costOf(usage, model, atMs || Date.now(), pricing) : null
+  const percent = hasUsage ? hitShare(usage) : null
+  const costText = cost === null ? t('dash') : formatCost(cost.amount, cost.currency)
+  const hitText = percent === null ? t('dash') : percent.toFixed(1).replace(/\.0$/, '') + '%'
+  const inputTokens = usage.uncachedInputTokens + usage.cacheReadTokens + usage.cacheWriteTokens
+  const titleLines = []
+  if (cost === null) titleLines.push(t('answerCostUnknown'))
+  else titleLines.push(t('answerCostLine', { cost: formatCost(cost.amount, cost.currency) }))
+  if (percent === null) titleLines.push(t('answerHitUnknown'))
+  else titleLines.push(t('answerHitLine', {
+    percent: percent.toFixed(1).replace(/\.0$/, ''),
+    hit: countText(usage.cacheReadTokens),
+    input: countText(inputTokens),
+    output: countText(usage.outputTokens),
+  }))
+  if (model !== null) titleLines.push(t('answerRouteLine', {
+    period: isPeakAt(atMs || Date.now()) ? t('peak') : t('offPeak'),
+    model,
+  }))
+  if (failure !== null) titleLines.push('mq: ' + failure)
+  else if (useChat === null) titleLines.push('mq: slot has no useChat')
+  else if (!found) titleLines.push('mq: turn tail not found')
+  else if (!hasUsage) titleLines.push('mq: no token usage on this turn')
+  const title = titleLines.filter((line) => line.length > 0).join(' · ')
+  return React.createElement('div', {
+    className: 'mq-answer',
+    title,
+    'data-model-quota-answer': String(turn),
+    'data-model-quota-source': source,
+  },
+  React.createElement('span', { className: 'mq-answer-label' }, t('costLabel')),
+  React.createElement('span', { className: 'mq-answer-value' }, costText),
+  React.createElement('span', { className: 'mq-answer-sep' }, '·'),
+  React.createElement('span', { className: 'mq-answer-label' }, t('hitLabel')),
+  React.createElement('span', { className: 'mq-answer-value' }, hitText),
+  )
+}
+
+
+/*
+ * DeepSeek peak / off-peak pricing, per the official Models & Pricing page
+ * (verified 2026-10-10):
+ *   peak: Beijing time, Monday-Friday, 09:00-12:00 and 14:00-18:00,
+ *         excluding Chinese statutory holidays;
+ *   off-peak: every other time, including weekends and holidays all day;
+ *   off-peak price = 50% of peak price.
+ * Windows are half-open [start, end). Beijing is fixed UTC+8 (no DST).
+ */
+const BJ_OFFSET_MS = 8 * 60 * 60 * 1000
+const PEAK_WINDOWS = [[9 * 60, 12 * 60], [14 * 60, 18 * 60]]
+const PRICING_HOLIDAYS_2026 = [
+  '2026-01-01', '2026-01-02',
+  '2026-02-16', '2026-02-17', '2026-02-18', '2026-02-19', '2026-02-20', '2026-02-23',
+  '2026-04-06',
+  '2026-05-01', '2026-05-04', '2026-05-05',
+  '2026-06-19',
+  '2026-09-25',
+  '2026-10-01', '2026-10-02', '2026-10-05', '2026-10-06', '2026-10-07',
+]
+const PRICING_HOLIDAYS = new Set(PRICING_HOLIDAYS_2026)
+const PRICING_CALENDAR_YEARS = [2026]
+const MINUTE_MS = 60 * 1000
+const DAY_MS = 24 * 60 * 60 * 1000
+
+function pad2(value) {
+  return value < 10 ? '0' + value : String(value)
+}
+
+function beijingParts(instantMs) {
+  const shifted = new Date(instantMs + BJ_OFFSET_MS)
+  const year = shifted.getUTCFullYear()
+  const month = shifted.getUTCMonth() + 1
+  const day = shifted.getUTCDate()
+  const hour = shifted.getUTCHours()
+  const minute = shifted.getUTCMinutes()
+  return {
+    year,
+    month,
+    day,
+    hour,
+    minute,
+    weekday: shifted.getUTCDay(),
+    minuteOfDay: hour * 60 + minute,
+    dateKey: year + '-' + pad2(month) + '-' + pad2(day),
+    dayStartMs: Date.UTC(year, month - 1, day) - BJ_OFFSET_MS,
+  }
+}
+
+function isPeakAt(instantMs) {
+  const parts = beijingParts(instantMs)
+  if (parts.weekday === 0 || parts.weekday === 6) return false
+  if (PRICING_HOLIDAYS.has(parts.dateKey)) return false
+  return PEAK_WINDOWS.some(([start, end]) => parts.minuteOfDay >= start && parts.minuteOfDay < end)
+}
+
+function nextSwitchAt(instantMs) {
+  const current = isPeakAt(instantMs)
+  const { dayStartMs } = beijingParts(instantMs)
+  const candidates = []
+  for (let day = 0; day < 21; day += 1) {
+    const base = dayStartMs + day * DAY_MS
+    for (const [start, end] of PEAK_WINDOWS) {
+      candidates.push(base + start * MINUTE_MS, base + end * MINUTE_MS)
+    }
+  }
+  candidates.sort((left, right) => left - right)
+  for (const at of candidates) {
+    if (at <= instantMs) continue
+    if (isPeakAt(at) !== current) return at
+  }
+  return null
+}
+
+function pricingAt(instantMs) {
+  const parts = beijingParts(instantMs)
+  const peak = isPeakAt(instantMs)
+  const nextAt = nextSwitchAt(instantMs)
+  return {
+    peak,
+    nextAt,
+    nextPeak: nextAt === null ? null : isPeakAt(nextAt),
+    msUntilSwitch: nextAt === null ? null : Math.max(0, nextAt - instantMs),
+    year: parts.year,
+    covered: PRICING_CALENDAR_YEARS.includes(parts.year),
+  }
+}
+
+function formatClock(instantMs) {
+  const parts = beijingParts(instantMs)
+  return pad2(parts.hour) + ':' + pad2(parts.minute)
+}
+
+function durationParts(ms) {
+  const total = Math.max(0, Math.ceil(ms / 1000))
+  return {
+    days: Math.floor(total / 86400),
+    hours: Math.floor((total % 86400) / 3600),
+    minutes: Math.floor((total % 3600) / 60),
+    seconds: total % 60,
+  }
+}
+
+function QuotaAction(props) {
+  const { wide } = props
+  const translate = typeof props.t === 'function' ? props.t : (key) => key
+  const t = (key, params) => {
+    const template = translate(key)
+    if (typeof template !== 'string' || params === undefined) return template
+    return template.replace(/\{(\w+)\}/g, (match, name) => (name in params ? String(params[name]) : match))
+  }
+
+  const [data, setData] = React.useState(null)
+  const [phase, setPhase] = React.useState('loading')
+  const [error, setError] = React.useState('')
+  const [open, setOpen] = React.useState(false)
+  const [busy, setBusy] = React.useState(false)
+  const [now, setNow] = React.useState(() => Date.now())
+  const [position, setPosition] = React.useState({ left: 16, bottom: 16, width: 320 })
+  const buttonRef = React.useRef(null)
+  const panelRef = React.useRef(null)
+  const aliveRef = React.useRef(true)
+  const lastDataRef = React.useRef(null)
+
+  const load = React.useCallback(async (force) => {
+    if (force) setBusy(true)
+    try {
+      const response = await fetch('/dsh-model-quota/status' + (force ? '?refresh=1' : ''), {
+        headers: { 'x-dsh-model-quota': '1', accept: 'application/json' },
+        cache: 'no-store',
+      })
+      if (!response.ok) throw new Error('HTTP ' + response.status)
+      const body = await response.json()
+      if (!aliveRef.current) return
+      lastDataRef.current = body
+      setData(body)
+      setPhase('ready')
+      setError('')
+    } catch (cause) {
+      if (!aliveRef.current) return
+      setPhase(lastDataRef.current === null ? 'error' : 'ready')
+      setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      if (aliveRef.current && force) setBusy(false)
+    }
+  }, [])
+
+  React.useEffect(() => {
+    aliveRef.current = true
+    load(false)
+    return () => { aliveRef.current = false }
+  }, [load])
+
+  React.useEffect(() => {
+    const refreshMs = Math.max(5000, Number(data?.refreshMs) || 30000)
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') load(false)
+    }, refreshMs)
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') load(false)
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [data?.refreshMs, load])
+
+  React.useEffect(() => {
+    const style = document.createElement('style')
+    style.setAttribute('data-dsh-model-quota', '')
+    style.textContent = CSS
+    document.head.appendChild(style)
+    return () => style.remove()
+  }, [])
+
+  React.useEffect(() => {
+    setNow(Date.now())
+    const timer = window.setInterval(() => setNow(Date.now()), open ? 1000 : 30000)
+    return () => window.clearInterval(timer)
+  }, [open])
+
+  React.useLayoutEffect(() => {
+    if (!open) return
+    const place = () => {
+      const element = buttonRef.current
+      if (element === null) return
+      const rect = element.getBoundingClientRect()
+      const width = Math.min(340, window.innerWidth - 16)
+      let left = wide ? rect.left : rect.right + 10
+      left = Math.min(Math.max(8, left), window.innerWidth - width - 8)
+      setPosition({
+        left,
+        bottom: Math.max(8, window.innerHeight - rect.top + 8),
+        width,
+      })
+    }
+    place()
+    window.addEventListener('resize', place)
+    return () => window.removeEventListener('resize', place)
+  }, [open, wide])
+
+  React.useEffect(() => {
+    if (!open) return
+    const onPointerDown = (event) => {
+      const target = event.target
+      if (buttonRef.current !== null && buttonRef.current.contains(target)) return
+      if (panelRef.current !== null && panelRef.current.contains(target)) return
+      setOpen(false)
+    }
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        setOpen(false)
+        buttonRef.current?.focus()
+      }
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [open])
+
+  React.useEffect(() => {
+    if (open) panelRef.current?.focus()
+  }, [open])
+
+  const providers = data !== null && Array.isArray(data.providers) ? data.providers : []
+  const connected = providers.filter((provider) =>
+    provider.status === 'ok' && Array.isArray(provider.wallets) && provider.wallets.length > 0)
+  const primary = connected.length > 0 ? connected[0] : null
+  const primaryWallet = primary !== null ? primary.wallets[0] : null
+  const threshold = Number(data?.lowThreshold) || 0
+  const low = primaryWallet !== null && Number(primaryWallet.total) <= threshold
+  const summary = primaryWallet !== null
+    ? formatMoney(primaryWallet.total, primaryWallet.currency)
+    : phase === 'loading' ? '···' : '—'
+  const extra = Math.max(0, connected.length - 1)
+  const dotClass = phase === 'error' ? ' mq-dot-error' : low ? ' mq-dot-low' : ' mq-dot-ok'
+  const providerName = (provider) => provider.id === 'deepseek-account'
+    ? t('account')
+    : provider.id === 'deepseek-official' ? t('api') : provider.label
+
+  const pricing = pricingAt(now)
+  const phaseLabel = pricing.peak ? t('peak') : t('offPeak')
+  const phaseBadge = (pricing.peak ? t('peakShort') : t('offPeakShort'))
+    + (pricing.peak ? '' : ' · ' + t('halfPrice'))
+  const phaseClass = 'mq-phase-' + (pricing.peak ? 'peak' : 'off')
+  const durationText = (ms) => {
+    const parts = durationParts(ms)
+    if (parts.days > 0) return t('durationDays', parts)
+    if (parts.hours > 0) return t('durationHours', parts)
+    return t('durationMinutes', parts)
+  }
+  const nextText = pricing.nextAt === null
+    ? t('noSwitch')
+    : t('nextSwitch', {
+      period: pricing.nextPeak ? t('peak') : t('offPeak'),
+      time: formatClock(pricing.nextAt),
+      duration: durationText(pricing.msUntilSwitch),
+    })
+
+  const buttonProps = {
+    ref: buttonRef,
+    type: 'button',
+    'aria-expanded': open,
+    'aria-haspopup': 'dialog',
+    'aria-label': t('title') + ' ' + summary + ' ' + phaseLabel,
+    title: t('title') + ' ' + summary + ' · ' + phaseLabel,
+    onClick: () => setOpen((value) => !value),
+  }
+
+  const button = wide
+    ? React.createElement('button', {
+      ...buttonProps,
+      className: 'mq-pill',
+    },
+    React.createElement('span', { className: 'mq-dot' + dotClass }),
+    React.createElement('span', { className: 'mq-text' },
+      React.createElement('span', { className: 'mq-caption' }, t('remaining')),
+      React.createElement('span', { className: 'mq-amount' + (low ? ' mq-low-text' : '') }, summary),
+    ),
+    React.createElement('span', { className: 'mq-phase ' + phaseClass }, phaseBadge),
+    extra > 0 ? React.createElement('span', { className: 'mq-badge' }, '+' + extra) : null,
+    React.createElement('span', { className: 'mq-chevron' }, open ? '▴' : '▾'),
+    )
+    : React.createElement('button', {
+      ...buttonProps,
+      className: 'mq-pill mq-pill-rail',
+    },
+    React.createElement('span', { className: 'mq-rail-amount' + (low ? ' mq-low-text' : '') }, summary),
+    React.createElement('span', { className: 'mq-rail-phase ' + phaseClass }, pricing.peak ? t('peakShort') : t('offPeakShort')),
+    )
+
+  const panel = open
+    ? React.createElement('div', {
+      ref: panelRef,
+      className: 'mq-panel',
+      role: 'dialog',
+      'aria-label': t('title'),
+      tabIndex: -1,
+      style: { left: position.left, bottom: position.bottom, width: position.width },
+    },
+    React.createElement('div', { className: 'mq-head' },
+      React.createElement('span', { className: 'mq-head-title' }, t('title')),
+      React.createElement('button', {
+        type: 'button',
+        className: 'mq-refresh' + (busy ? ' mq-spin' : ''),
+        title: t('refresh'),
+        'aria-label': t('refresh'),
+        onClick: () => load(true),
+      }, '↻'),
+    ),
+    React.createElement('div', { className: 'mq-pricing' },
+      React.createElement('div', { className: 'mq-pricing-head' },
+        React.createElement('span', { className: 'mq-pricing-caption' }, t('pricingPeriod')),
+        React.createElement('span', { className: 'mq-phase mq-phase-lg ' + phaseClass },
+          phaseLabel + (pricing.peak ? '' : ' · ' + t('halfPrice'))),
+      ),
+      React.createElement('div', { className: 'mq-pricing-line' }, nextText),
+      React.createElement('div', { className: 'mq-rule' },
+        React.createElement('strong', null, t('peak') + '：'), t('peakRule')),
+      React.createElement('div', { className: 'mq-rule' },
+        React.createElement('strong', null, t('offPeak') + '：'), t('offPeakRule')),
+      React.createElement('div', { className: 'mq-rule-muted' },
+        (pricing.covered
+          ? t('holidayCovered', { year: pricing.year })
+          : t('holidayEstimate', { year: pricing.year }))
+        + ' · ' + t('beijingTime', { time: formatClock(now) })),
+    ),
+    providers.length === 0
+      ? React.createElement('div', {
+        className: 'mq-note' + (phase === 'error' ? ' mq-note-error' : ''),
+      }, phase === 'loading'
+        ? t('loading')
+        : phase === 'error'
+          ? t('error') + (error.length > 0 ? '：' + error : '')
+          : t('empty'))
+      : providers.map((provider) => React.createElement('div', {
+        className: 'mq-provider',
+        key: provider.id,
+      },
+      React.createElement('div', { className: 'mq-provider-head' },
+        React.createElement('span', { className: 'mq-provider-name' }, providerName(provider)),
+        provider.status === 'ok'
+          ? null
+          : React.createElement('span', {
+            className: 'mq-tag' + (provider.status === 'error' ? ' mq-tag-error' : ''),
+          }, provider.status === 'signed-out' ? t('signedOut') : t('error')),
+      ),
+      provider.status === 'ok'
+        ? provider.wallets.map((wallet) => React.createElement('div', { key: wallet.currency },
+          React.createElement('div', { className: 'mq-wallet' },
+            React.createElement('span', {
+              className: 'mq-wallet-amount' + (Number(wallet.total) <= threshold ? ' mq-low-text' : ''),
+            }, formatMoney(wallet.total, wallet.currency)),
+            React.createElement('span', { className: 'mq-wallet-sub' },
+              Number(wallet.bonus) > 0 ? t('bonus') + ' ' + formatMoney(wallet.bonus, wallet.currency) : '',
+            ),
+          ),
+        ))
+        : React.createElement('div', { className: 'mq-note mq-note-error' }, provider.error || t('error')),
+      ))
+    ,
+    low ? React.createElement('div', { className: 'mq-alert' }, '⚠ ' + t('low')) : null,
+    React.createElement('div', { className: 'mq-foot' },
+      React.createElement('span', null, data?.generatedAt
+        ? t('updated', { time: new Date(data.generatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) })
+        : t('loading')),
+      React.createElement('span', null, t('auto', { seconds: Math.round((Number(data?.refreshMs) || 30000) / 1000) })),
+    ),
+    )
+    : null
+
+  return React.createElement('div', { className: 'mq-scope' }, button, panel)
+}
+
+    return {
+      inject: ['slots', 'locale'],
+      apply(ctx) {
+        ctx.locale.register(NS, MESSAGES)
+        ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
+          name: 'sidebar.footer.action',
+          id: 'model-quota',
+          locale: NS,
+        }, QuotaAction))
+        ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
+          name: 'conversation.chat.turnTail',
+          id: 'model-quota-answer-cost',
+          order: 20,
+          locale: NS,
+        }, TurnCostRow))
+      },
+    }
+  },
+})

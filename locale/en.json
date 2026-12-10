@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Model quota",
+    "description": "Shows connected-model balances and the current DeepSeek peak/off-peak pricing window (with countdown) at the bottom-left of the sidebar, plus each answer's cost and cache-hit rate.",
+    "detail": "docs/DETAIL.md"
+  }
+}

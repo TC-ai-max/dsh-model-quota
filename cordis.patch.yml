@@ -1,0 +1,7 @@
+- insert:
+    - id: model-quota
+      name: '@local/dsh-model-quota'
+      config:
+        lowThreshold: 10
+        pollMs: 30000
+        cacheMs: 10000
