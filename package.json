@@ -1,8 +1,8 @@
 {
   "name": "@local/dsh-model-quota",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "private": true,
-  "description": "Shows connected-model balances and the current DeepSeek peak/off-peak pricing window at the bottom-left of the DSH sidebar, and each answer's cost with its cache-hit rate.",
+  "description": "Shows connected-model balances (DeepSeek, ModelGo, Kimi, SiliconFlow, OpenRouter, MiMo, DeepInfra, MiniMax, Zhipu, OpenAI, Claude, Volcengine Ark, Aliyun) and the DeepSeek peak/off-peak pricing window at the bottom-left of the DSH sidebar, plus each answer cost with its cache-hit rate.",
   "license": "MIT",
   "author": "yb-zhai",
   "homepage": "https://github.com/TC-ai-max/dsh-model-quota#readme",
@@ -20,7 +20,13 @@
     "quota",
     "balance",
     "pricing",
-    "cache-hit"
+    "cache-hit",
+    "openai",
+    "anthropic",
+    "kimi",
+    "siliconflow",
+    "openrouter",
+    "doubao"
   ],
   "type": "module",
   "exports": {

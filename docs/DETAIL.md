@@ -23,10 +23,26 @@
 | DeepSeek 账户 | 已登录的 DSH DeepSeek 账户服务 | 充值余额 + 赠送余额，按币种分别汇总 |
 | DeepSeek API | `DEEPSEEK_API_KEY`，请求 `https://api.deepseek.com/user/balance` | 充值余额、赠送余额、总余额 |
 | ModelGo | `MODELGO_ACCESS_TOKEN`（`mgpat_` 个人访问令牌），请求 `https://modelgo-web-api.modelgo.ai/api/openapi/v1/user/balance` | 可用余额与赠送余额 |
+| Kimi（Moonshot） | `MOONSHOT_API_KEY` / `KIMI_API_KEY`，请求 `/v1/users/me/balance` | 现金余额、代金券、可用余额 |
+| 硅基流动 | `SILICONFLOW_API_KEY`，请求 `/v1/user/info` | 充值余额、赠送余额 |
+| OpenRouter | `OPENROUTER_API_KEY`，请求 `/api/v1/credits` | 总额度 − 已用（USD） |
+| 小米 MiMo | `MIMO_API_KEY` / `XIAOMI_API_KEY`，请求 `/v1/platform/balance` | 现金余额、赠送余额 |
+| DeepInfra | `DEEPINFRA_API_KEY`，请求 `/v1/me?checklist=true` | Stripe 余额（USD） |
+| MiniMax | `MINIMAX_ADMIN_API_KEY`，请求 `/v1/admin/balance` | 可用余额 |
+| 智谱 GLM | `ZHIPU_API_KEY`，请求 `/api/biz/account/query-customer-account-report` | 可用余额 |
+| OpenAI（GPT） | `OPENAI_ADMIN_KEY`，请求 `/v1/organization/costs` | 近 30 天消费（官方无余额接口） |
+| Claude（Anthropic） | `ANTHROPIC_ADMIN_KEY`，请求 `/v1/organizations/cost_report` | 近 30 天消费（美分折算美元） |
+| 火山方舟（豆包） | `VOLCENGINE_ACCESS_KEY` + `VOLCENGINE_SECRET_KEY`，签名请求 `QueryBalanceAcct` | 可用余额、现金余额 |
+| 阿里云百炼（千问） | `ALIYUN_ACCESS_KEY_ID` + `ALIYUN_ACCESS_KEY_SECRET`，签名请求 `QueryAccountBalance` | 可用余额、现金余额 |
+| Gemini、xAI、Groq、Mistral、Together、千帆、混元、星火 | 只检测是否已配置 Key | 标注“该平台未提供余额查询 API” |
 
-未检测到对应凭据的提供商会自动隐藏；DeepSeek 账户未登录时显示“未登录”。接口不可用时显示“读取失败”，不会影响 DSH 本身。
+未检测到对应凭据的提供商会自动隐藏；已连接但平台没有余额接口的提供商会保留一行并说明原因，不会静默消失。DeepSeek 账户未登录时显示“未登录”，接口不可用时显示“读取失败”。
+
+每行可能附带 `近 30 天消费`：OpenAI 与 Anthropic 只提供消费报表，没有预付余额接口，因此显示消费额而不是余额。
 
 > ModelGo 的余额 OpenAPI 只接受 `mgpat_` 开头的个人访问令牌。模型调用密钥（`mgk_`）无法读取余额，因此仅在同时配置 `MODELGO_ACCESS_TOKEN` 后显示 ModelGo。若把 `mgpat_` 令牌直接存为 `MODELGO_API_KEY`，也会自动识别。
+
+> 火山方舟与阿里云百炼的余额接口要求签名（AK/SK），不是 Bearer Token；只配推理 Key 时会显示“需 AccessKey / SecretKey 才能查询余额”。
 
 ## 配置
 
@@ -37,6 +53,10 @@ config:
   lowThreshold: 10    # 低于该金额时高亮提醒（按钱包币种）
   pollMs: 30000       # 自动刷新间隔，最小 5000
   cacheMs: 10000      # Host 端缓存时间，0 表示每次都实时读取
+  # providers:        # 可选：改某个提供商的凭据名 / 接口地址，或整个关掉
+  #   moonshot: { apiKeyEnv: MY_KIMI_KEY, baseURL: https://api.moonshot.ai }
+  #   volcengine: { accessKeyEnv: MY_VOLC_AK, secretKeyEnv: MY_VOLC_SK }
+  #   zhipu: { enabled: false }
   # pricing:          # 可选：覆盖回答费用用的单价（CNY / 百万 tokens，峰时价）
   #   currency: CNY
   #   offPeakDiscount: 0.5

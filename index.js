@@ -2,10 +2,17 @@
  * Host half of the model-quota bundle.
  *
  * Reads balances that DSH can verify without exposing credentials to the
- * browser:
+ * browser. A provider only appears once one of its credential references is
+ * configured, so the panel lists exactly the models this profile can actually
+ * reach:
  *  - DeepSeek account wallets through the mounted `deepseekAccount` service;
  *  - DeepSeek API-key balance through GET https://api.deepseek.com/user/balance;
- *  - ModelGo balance through GET .../api/openapi/v1/user/balance.
+ *  - ModelGo balance through GET .../api/openapi/v1/user/balance;
+ *  - other vendors that publish a balance endpoint (Kimi, SiliconFlow,
+ *    OpenRouter, Xiaomi MiMo, DeepInfra, MiniMax, Zhipu);
+ *  - vendors that only expose spend through an admin key (OpenAI, Anthropic);
+ *  - vendors whose balance needs a signed request (Volcengine Ark / Doubao,
+ *    Aliyun Bailian / Qwen).
  *
  * The browser half polls one same-origin JSON route. API keys never leave the
  * Host and are never written to the response or logs.
@@ -15,6 +22,8 @@ const ROUTE = '/dsh-model-quota/status'
 const DEFAULT_POLL_MS = 30_000
 const DEFAULT_CACHE_MS = 10_000
 const DEFAULT_LOW_THRESHOLD = 10
+const REQUEST_TIMEOUT_MS = 9_000
+const USER_AGENT = 'dsh-model-quota/1.2'
 
 /**
  * DeepSeek list prices in CNY per million tokens at peak hours, from the
@@ -85,14 +94,78 @@ const messageOf = (error) => {
   return '读取失败'
 }
 
+/**
+ * Translate transport failures into one readable state. A vendor that cannot
+ * be reached from this machine is a network fact, not a broken contract, and
+ * the panel says so instead of printing undici's "fetch failed".
+ */
+const NETWORK_FAILURE = /fetch failed|network|ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|aborted|超时/i
+
+const failureText = (error) => {
+  const message = messageOf(error)
+  return NETWORK_FAILURE.test(message) ? '网络不可达' : message
+}
+
+const bearer = (key) => ({ authorization: `Bearer ${key}` })
+
+const trimSlash = (value) => value.replace(/\/+$/, '')
+
+async function requestJson(url, headers = {}) {
+  const response = await fetch(url, {
+    headers: {
+      accept: 'application/json',
+      'user-agent': USER_AGENT,
+      ...headers,
+    },
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  })
+  if (!response.ok) throw new Error(`HTTP ${response.status}`)
+  return response.json()
+}
+
+/** One currency wallet; `total` defaults to cash plus bonus. */
+function wallet(currency, balance, bonus = 0, total) {
+  const cash = toNumber(balance)
+  const gift = toNumber(bonus)
+  const explicit = Number(total)
+  return {
+    currency: currency === 'USD' ? 'USD' : 'CNY',
+    balance: fixed(cash),
+    bonus: fixed(gift),
+    total: fixed(Number.isFinite(explicit) ? explicit : cash + gift),
+  }
+}
+
+/**
+ * First finite number whose key matches the pattern anywhere in a small JSON
+ * tree. Vendors rename wallet fields between console versions, so balance
+ * probes read defensively instead of pinning one exact shape.
+ */
+function pickNumber(source, pattern, depth = 4) {
+  if (source === null || typeof source !== 'object' || depth < 0) return undefined
+  for (const [key, value] of Object.entries(source)) {
+    if (pattern.test(key)) {
+      if (typeof value === 'number' && Number.isFinite(value)) return value
+      if (typeof value === 'string' && value.trim().length > 0 && Number.isFinite(Number(value))) return Number(value)
+    }
+  }
+  for (const value of Object.values(source)) {
+    if (value !== null && typeof value === 'object') {
+      const found = pickNumber(value, pattern, depth - 1)
+      if (found !== undefined) return found
+    }
+  }
+  return undefined
+}
+
 /** Aggregate recharge and bonus wallets by currency. */
 function accountWallets(normalWallets, bonusWallets) {
   const byCurrency = new Map()
   const add = (wallets, field) => {
-    for (const wallet of Array.isArray(wallets) ? wallets : []) {
-      const currency = wallet?.currency === 'USD' ? 'USD' : 'CNY'
+    for (const entry of Array.isArray(wallets) ? wallets : []) {
+      const currency = entry?.currency === 'USD' ? 'USD' : 'CNY'
       const row = byCurrency.get(currency) ?? { currency, balance: 0, bonus: 0 }
-      row[field] += toNumber(wallet?.balance)
+      row[field] += toNumber(entry?.balance)
       byCurrency.set(currency, row)
     }
   }
@@ -140,17 +213,18 @@ async function readCredential(ctx, ref) {
   return hit?.value
 }
 
-async function fetchJson(url, apiKey) {
-  const response = await fetch(url, {
-    headers: {
-      authorization: `Bearer ${apiKey}`,
-      accept: 'application/json',
-      'user-agent': 'dsh-model-quota/1.0',
-    },
-    signal: AbortSignal.timeout(9_000),
-  })
-  if (!response.ok) throw new Error(`HTTP ${response.status}`)
-  return response.json()
+/** First configured reference in the candidate list, or undefined. */
+async function resolveFirst(ctx, refs) {
+  for (const ref of refs) {
+    let value
+    try {
+      value = await readCredential(ctx, ref)
+    } catch (error) {
+      continue
+    }
+    if (typeof value === 'string' && value.trim().length > 0) return value.trim()
+  }
+  return undefined
 }
 
 async function readDeepSeekApiKey(ctx) {
@@ -162,7 +236,7 @@ async function readDeepSeekApiKey(ctx) {
   }
   if (key === undefined || key.length === 0) return null
   try {
-    const body = await fetchJson('https://api.deepseek.com/user/balance', key)
+    const body = await requestJson('https://api.deepseek.com/user/balance', bearer(key))
     const infos = Array.isArray(body?.balance_infos) ? body.balance_infos : []
     if (infos.length === 0) {
       return { id: 'deepseek-official', label: 'DeepSeek API', status: 'error', error: '余额响应为空' }
@@ -197,7 +271,7 @@ async function readModelGo(ctx) {
   // so leave the provider out instead of showing a permanent 401.
   if (key === undefined || key.length === 0 || !key.startsWith('mgpat_')) return null
   try {
-    const body = await fetchJson('https://modelgo-web-api.modelgo.ai/api/openapi/v1/user/balance', key)
+    const body = await requestJson('https://modelgo-web-api.modelgo.ai/api/openapi/v1/user/balance', bearer(key))
     const items = Array.isArray(body?.items) ? body.items : [body]
     const byCurrency = new Map()
     for (const item of items) {
@@ -227,6 +301,406 @@ async function readModelGo(ctx) {
   }
 }
 
+/**
+ * Vendors with a documented balance endpoint that takes the model API key as
+ * a bearer token. `refs` lists the environment names a profile may use; the
+ * first one that resolves wins.
+ */
+const KEY_PROVIDERS = [
+  {
+    id: 'moonshot',
+    label: 'Kimi（Moonshot）',
+    refs: ['MOONSHOT_API_KEY', 'KIMI_API_KEY'],
+    baseURL: 'https://api.moonshot.cn',
+    async read(key, base) {
+      const body = await requestJson(`${base}/v1/users/me/balance`, bearer(key))
+      const data = body?.data ?? body
+      const total = data?.available_balance
+      const cash = data?.cash_balance
+      const voucher = data?.voucher_balance
+      if (total === undefined && cash === undefined) throw new Error('余额响应为空')
+      return { wallets: [wallet('CNY', cash ?? total, voucher, total)] }
+    },
+  },
+  {
+    id: 'siliconflow',
+    label: '硅基流动 SiliconFlow',
+    refs: ['SILICONFLOW_API_KEY', 'SILICON_FLOW_API_KEY'],
+    baseURL: 'https://api.siliconflow.cn',
+    async read(key, base) {
+      const body = await requestJson(`${base}/v1/user/info`, bearer(key))
+      const data = body?.data ?? body
+      const total = data?.totalBalance
+      const charge = data?.chargeBalance
+      const gift = data?.balance
+      if (total === undefined && charge === undefined) throw new Error('余额响应为空')
+      return { wallets: [wallet('CNY', charge ?? total, gift, total)] }
+    },
+  },
+  {
+    id: 'openrouter',
+    label: 'OpenRouter',
+    refs: ['OPENROUTER_API_KEY'],
+    baseURL: 'https://openrouter.ai',
+    async read(key, base) {
+      const body = await requestJson(`${base}/api/v1/credits`, bearer(key))
+      const data = body?.data ?? body
+      const credits = toNumber(data?.total_credits ?? data?.credits)
+      const usage = toNumber(data?.total_usage ?? data?.usage)
+      if (data?.total_credits === undefined && data?.credits === undefined) throw new Error('余额响应为空')
+      return { wallets: [wallet('USD', credits - usage, 0, credits - usage)] }
+    },
+  },
+  {
+    id: 'mimo',
+    label: '小米 MiMo',
+    refs: ['MIMO_API_KEY', 'XIAOMI_API_KEY', 'XIAOMIMIMO_API_KEY'],
+    baseURL: 'https://api.xiaomimimo.com',
+    async read(key, base) {
+      // The platform accepts either header form; send both so a console-issued
+      // `sk-` key works whichever one the gateway checks first.
+      const body = await requestJson(`${base}/v1/platform/balance`, { ...bearer(key), 'api-key': key })
+      const data = body?.data ?? body
+      const cash = data?.cash_balance ?? data?.cashBalance
+      const gift = data?.gift_balance ?? data?.giftBalance
+      const total = data?.available_balance ?? data?.availableBalance
+      const currency = data?.currency === 'USD' ? 'USD' : 'CNY'
+      if (cash === undefined && total === undefined) throw new Error('余额响应为空')
+      return { wallets: [wallet(currency, cash ?? total, gift, total)] }
+    },
+  },
+  {
+    id: 'deepinfra',
+    label: 'DeepInfra',
+    refs: ['DEEPINFRA_API_KEY'],
+    baseURL: 'https://api.deepinfra.com',
+    async read(key, base) {
+      const body = await requestJson(`${base}/v1/me?checklist=true`, bearer(key))
+      const balance = body?.checklist?.stripe_balance ?? body?.stripe_balance
+      if (balance === undefined) throw new Error('余额响应为空')
+      return { wallets: [wallet('USD', balance)] }
+    },
+  },
+  {
+    id: 'minimax',
+    label: 'MiniMax',
+    // The Admin API is the only balance surface; an inference key answers 401.
+    refs: ['MINIMAX_ADMIN_API_KEY', 'MINIMAX_API_KEY'],
+    baseURL: 'https://api.minimax.io',
+    async read(key, base) {
+      const body = await requestJson(`${base}/v1/admin/balance`, bearer(key))
+      const available = pickNumber(body?.data ?? body, /^(available|balance|remaining)/i)
+      if (available === undefined) throw new Error('余额响应为空')
+      return { wallets: [wallet('USD', available)] }
+    },
+  },
+  {
+    id: 'zhipu',
+    label: '智谱 GLM',
+    refs: ['ZHIPU_API_KEY', 'GLM_API_KEY', 'BIGMODEL_API_KEY'],
+    baseURL: 'https://open.bigmodel.cn',
+    async read(key, base) {
+      // BigModel publishes no documented balance endpoint; this is the console
+      // query the web app itself uses. Keys are sent as a bare bearer token.
+      const body = await requestJson(`${base}/api/biz/account/query-customer-account-report`, bearer(key))
+      const available = pickNumber(body?.data ?? body, /balance/i)
+      if (available === undefined) throw new Error('余额响应为空')
+      return { wallets: [wallet('CNY', available)] }
+    },
+  },
+  {
+    id: 'openai',
+    label: 'OpenAI（GPT）',
+    refs: ['OPENAI_ADMIN_KEY', 'OPENAI_API_KEY'],
+    baseURL: 'https://api.openai.com',
+    adminOnly: true,
+    // No prepaid-balance endpoint exists for project keys; the organization
+    // costs report (Admin key) is the only programmatic money view.
+    async read(key, base) {
+      const start = Math.floor((Date.now() - 30 * 86_400_000) / 1000)
+      const body = await requestJson(
+        `${base}/v1/organization/costs?start_time=${start}&bucket_width=1d&limit=31`,
+        bearer(key),
+      )
+      let total = 0
+      let currency = 'USD'
+      for (const bucket of Array.isArray(body?.data) ? body.data : []) {
+        for (const result of Array.isArray(bucket?.results) ? bucket.results : []) {
+          total += toNumber(result?.amount?.value)
+          if (typeof result?.amount?.currency === 'string') currency = result.amount.currency
+        }
+      }
+      return { wallets: [], spend: { amount: fixed(total), currency, period: '30d' } }
+    },
+  },
+  {
+    id: 'anthropic',
+    label: 'Claude（Anthropic）',
+    refs: ['ANTHROPIC_ADMIN_KEY', 'ANTHROPIC_API_KEY'],
+    baseURL: 'https://api.anthropic.com',
+    adminOnly: true,
+    // Anthropic has no balance endpoint at all; the Admin cost report exposes
+    // spend in USD cents, so every amount is divided by 100 before display.
+    async read(key, base) {
+      const end = new Date()
+      const start = new Date(end.getTime() - 30 * 86_400_000)
+      const iso = (date) => date.toISOString().replace(/\.\d{3}Z$/, 'Z')
+      const query = `starting_at=${encodeURIComponent(iso(start))}&ending_at=${encodeURIComponent(iso(end))}&bucket_width=1d&limit=31`
+      const body = await requestJson(`${base}/v1/organizations/cost_report?${query}`, {
+        'x-api-key': key,
+        'anthropic-version': '2023-06-01',
+      })
+      let cents = 0
+      for (const bucket of Array.isArray(body?.data) ? body.data : []) {
+        for (const result of Array.isArray(bucket?.results) ? bucket.results : []) {
+          cents += toNumber(result?.amount)
+        }
+      }
+      return { wallets: [], spend: { amount: fixed(cents / 100), currency: 'USD', period: '30d' } }
+    },
+  },
+]
+
+/**
+ * Vendors whose billing endpoint needs a signed request. The access key and
+ * secret key are both required; a missing pair hides the provider.
+ */
+const PAIR_PROVIDERS = [
+  {
+    id: 'volcengine',
+    label: '火山方舟（豆包）',
+    accessKeyRefs: ['VOLCENGINE_ACCESS_KEY', 'VOLC_ACCESSKEY', 'VOLC_ACCESS_KEY_ID'],
+    secretKeyRefs: ['VOLCENGINE_SECRET_KEY', 'VOLC_SECRETKEY', 'VOLC_SECRET_ACCESS_KEY'],
+    baseURL: 'https://open.volcengineapi.com',
+    async read(accessKey, secretKey, base) {
+      const { createHash, createHmac } = await import('node:crypto')
+      const host = new URL(base).host
+      const region = 'cn-north-1'
+      const service = 'billing'
+      const query = 'Action=QueryBalanceAcct&Version=2022-01-01'
+      const payloadHash = createHash('sha256').update('').digest('hex')
+      const xDate = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')
+      const shortDate = xDate.slice(0, 8)
+      const canonicalHeaders = `host:${host}\nx-content-sha256:${payloadHash}\nx-date:${xDate}`
+      const signedHeaders = 'host;x-content-sha256;x-date'
+      const canonicalRequest = [
+        'GET', '/', query, canonicalHeaders, signedHeaders, payloadHash,
+      ].join('\n')
+      const scope = `${shortDate}/${region}/${service}/request`
+      const stringToSign = [
+        'HMAC-SHA256', xDate, scope,
+        createHash('sha256').update(canonicalRequest).digest('hex'),
+      ].join('\n')
+      const sign = (key, value) => createHmac('sha256', key).update(value).digest()
+      const signingKey = sign(sign(sign(sign(secretKey, shortDate), region), service), 'request')
+      const signature = createHmac('sha256', signingKey).update(stringToSign).digest('hex')
+      const authorization = `HMAC-SHA256 Credential=${accessKey}/${scope}, `
+        + `SignedHeaders=${signedHeaders}, Signature=${signature}`
+      const body = await requestJson(`${trimSlash(base)}/?${query}`, {
+        authorization,
+        'x-date': xDate,
+        'x-content-sha256': payloadHash,
+      })
+      const failure = body?.ResponseMetadata?.Error
+      if (failure !== undefined && failure !== null) {
+        throw new Error(String(failure.Code ?? '签名请求失败') + '：' + String(failure.Message ?? ''))
+      }
+      const result = body?.Result ?? body ?? {}
+      const available = toNumber(result.AvailableBalance)
+      const cash = toNumber(result.CashBalance)
+      const credit = Math.max(0, available - cash)
+      return { wallets: [wallet('CNY', cash, credit, available)] }
+    },
+  },
+  {
+    id: 'aliyun',
+    label: '阿里云百炼（通义千问）',
+    accessKeyRefs: ['ALIYUN_ACCESS_KEY_ID', 'ALIBABA_CLOUD_ACCESS_KEY_ID'],
+    secretKeyRefs: ['ALIYUN_ACCESS_KEY_SECRET', 'ALIBABA_CLOUD_ACCESS_KEY_SECRET'],
+    baseURL: 'https://business.aliyuncs.com',
+    async read(accessKey, secretKey, base) {
+      const { createHmac, randomUUID } = await import('node:crypto')
+      const params = {
+        AccessKeyId: accessKey,
+        Action: 'QueryAccountBalance',
+        Format: 'JSON',
+        SignatureMethod: 'HMAC-SHA1',
+        SignatureNonce: randomUUID(),
+        SignatureVersion: '1.0',
+        Timestamp: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+        Version: '2017-12-14',
+      }
+      const encode = (value) => encodeURIComponent(value)
+        .replace(/[!'()*]/g, (char) => '%' + char.charCodeAt(0).toString(16).toUpperCase())
+      const canonical = Object.keys(params).sort()
+        .map((key) => `${encode(key)}=${encode(params[key])}`)
+        .join('&')
+      const stringToSign = `GET&%2F&${encode(canonical)}`
+      const signature = createHmac('sha1', secretKey + '&').update(stringToSign).digest('base64')
+      const body = await requestJson(`${trimSlash(base)}/?${canonical}&Signature=${encode(signature)}`)
+      if (body?.Success === false || (body?.Code !== undefined && body?.Data === undefined)) {
+        throw new Error(String(body?.Message ?? body?.Code ?? '签名请求失败'))
+      }
+      const data = body?.Data ?? {}
+      const available = toNumber(data.AvailableAmount)
+      const cash = toNumber(data.AvailableCashAmount)
+      const currency = data.Currency === 'USD' ? 'USD' : 'CNY'
+      return { wallets: [wallet(currency, cash, Math.max(0, available - cash), available)] }
+    },
+  },
+]
+
+/**
+ * Vendors that DSH can connect but that publish no queryable balance for an
+ * API key. They still appear once connected, labelled with what is missing,
+ * so the panel never silently drops a model the user pays for.
+ */
+const NO_BALANCE_PROVIDERS = [
+  {
+    id: 'google',
+    label: 'Google Gemini',
+    refs: ['GOOGLE_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY', 'GOOGLE_AI_STUDIO_API_KEY'],
+    note: 'no-balance-api',
+  },
+  {
+    id: 'ark',
+    label: '豆包 API Key',
+    refs: ['ARK_API_KEY', 'DOUBAO_API_KEY'],
+    note: 'needs-aksk',
+  },
+  {
+    id: 'dashscope',
+    label: '通义千问 DashScope',
+    refs: ['DASHSCOPE_API_KEY', 'QWEN_API_KEY'],
+    note: 'needs-aksk',
+  },
+  {
+    id: 'xai',
+    label: 'xAI Grok',
+    refs: ['XAI_API_KEY', 'GROK_API_KEY'],
+    note: 'no-balance-api',
+  },
+  {
+    id: 'groq',
+    label: 'Groq',
+    refs: ['GROQ_API_KEY'],
+    note: 'no-balance-api',
+  },
+  {
+    id: 'mistral',
+    label: 'Mistral',
+    refs: ['MISTRAL_API_KEY'],
+    note: 'no-balance-api',
+  },
+  {
+    id: 'together',
+    label: 'Together AI',
+    refs: ['TOGETHER_API_KEY', 'TOGETHER_AI_API_KEY'],
+    note: 'no-balance-api',
+  },
+  {
+    id: 'qianfan',
+    label: '百度千帆',
+    refs: ['QIANFAN_API_KEY', 'BAIDU_API_KEY'],
+    note: 'no-balance-api',
+  },
+  {
+    id: 'hunyuan',
+    label: '腾讯混元',
+    refs: ['HUNYUAN_API_KEY', 'TENCENT_API_KEY'],
+    note: 'no-balance-api',
+  },
+  {
+    id: 'spark',
+    label: '讯飞星火',
+    refs: ['SPARK_API_KEY', 'IFLYTEK_API_KEY'],
+    note: 'no-balance-api',
+  },
+]
+
+function providerConfig(config, id) {
+  const table = config.providers
+  if (table === null || typeof table !== 'object') return {}
+  const entry = table[id]
+  return entry !== null && typeof entry === 'object' ? entry : {}
+}
+
+function normalizeRefs(value) {
+  if (typeof value === 'string' && value.length > 0) return [value]
+  if (Array.isArray(value)) {
+    const refs = value.filter((item) => typeof item === 'string' && item.length > 0)
+    if (refs.length > 0) return refs
+  }
+  return undefined
+}
+
+function baseURLOf(config, spec) {
+  const override = providerConfig(config, spec.id).baseURL
+  const base = typeof override === 'string' && override.length > 0 ? override : spec.baseURL
+  return trimSlash(base)
+}
+
+function errorOf(spec, error) {
+  const message = failureText(error)
+  // A project key on an admin-only endpoint is a configuration fact, not a
+  // transport failure: say so instead of printing a bare "HTTP 401".
+  if (spec.adminOnly === true && /HTTP (401|403)/.test(message)) {
+    return { id: spec.id, label: spec.label, status: 'unsupported', note: 'needs-admin-key' }
+  }
+  return { id: spec.id, label: spec.label, status: 'error', error: message }
+}
+
+async function readKeyProvider(ctx, config, spec) {
+  const override = providerConfig(config, spec.id)
+  if (override.enabled === false) return null
+  const refs = normalizeRefs(override.apiKeyEnv) ?? spec.refs
+  const key = await resolveFirst(ctx, refs)
+  if (key === undefined) return null
+  try {
+    const result = await spec.read(key, baseURLOf(config, spec))
+    const wallets = Array.isArray(result?.wallets) ? result.wallets : []
+    const spend = result?.spend
+    if (wallets.length === 0 && spend === undefined) throw new Error('余额响应为空')
+    return {
+      id: spec.id,
+      label: spec.label,
+      status: 'ok',
+      wallets,
+      ...(spend === undefined ? {} : { spend }),
+    }
+  } catch (error) {
+    return errorOf(spec, error)
+  }
+}
+
+async function readPairProvider(ctx, config, spec) {
+  const override = providerConfig(config, spec.id)
+  if (override.enabled === false) return null
+  const accessRefs = normalizeRefs(override.accessKeyEnv) ?? spec.accessKeyRefs
+  const secretRefs = normalizeRefs(override.secretKeyEnv) ?? spec.secretKeyRefs
+  const accessKey = await resolveFirst(ctx, accessRefs)
+  if (accessKey === undefined) return null
+  const secretKey = await resolveFirst(ctx, secretRefs)
+  if (secretKey === undefined) return null
+  try {
+    const result = await spec.read(accessKey, secretKey, baseURLOf(config, spec))
+    const wallets = Array.isArray(result?.wallets) ? result.wallets : []
+    if (wallets.length === 0) throw new Error('余额响应为空')
+    return { id: spec.id, label: spec.label, status: 'ok', wallets }
+  } catch (error) {
+    return { id: spec.id, label: spec.label, status: 'error', error: failureText(error) }
+  }
+}
+
+async function readUnsupportedProvider(ctx, config, spec) {
+  const override = providerConfig(config, spec.id)
+  if (override.enabled === false) return null
+  const refs = normalizeRefs(override.apiKeyEnv) ?? spec.refs
+  const key = await resolveFirst(ctx, refs)
+  if (key === undefined) return null
+  return { id: spec.id, label: spec.label, status: 'unsupported', note: spec.note }
+}
+
 function apply(ctx, config = {}) {
   const pollMs = clamp(config.pollMs, 5_000, 600_000, DEFAULT_POLL_MS)
   const cacheMs = clamp(config.cacheMs, 0, 600_000, DEFAULT_CACHE_MS)
@@ -238,11 +712,21 @@ function apply(ctx, config = {}) {
   let inflight = null
 
   const collect = async () => {
-    const providers = (await Promise.all([
+    const tasks = [
       readAccount(ctx),
       readDeepSeekApiKey(ctx),
       readModelGo(ctx),
-    ])).filter((provider) => provider !== null)
+      ...KEY_PROVIDERS.map((spec) => readKeyProvider(ctx, config, spec)),
+      ...PAIR_PROVIDERS.map((spec) => readPairProvider(ctx, config, spec)),
+      ...NO_BALANCE_PROVIDERS.map((spec) => readUnsupportedProvider(ctx, config, spec)),
+    ]
+    const settled = await Promise.all(tasks.map((task) => Promise.resolve(task).catch((error) => ({
+      id: 'unknown',
+      label: 'unknown',
+      status: 'error',
+      error: messageOf(error),
+    }))))
+    const providers = settled.filter((provider) => provider !== null && provider !== undefined)
     return {
       generatedAt: new Date().toISOString(),
       refreshMs: pollMs,

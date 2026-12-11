@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Model quota",
-    "description": "Shows connected-model balances and the current DeepSeek peak/off-peak pricing window (with countdown) at the bottom-left of the sidebar, plus each answer's cost and cache-hit rate.",
+    "description": "Shows the remaining balance of every connected model provider (DeepSeek account and API, ModelGo, Kimi, SiliconFlow, OpenRouter, Xiaomi MiMo, DeepInfra, MiniMax, Zhipu, OpenAI, Claude, Volcengine Ark, Aliyun Bailian; unconnected ones stay hidden) and the current DeepSeek peak/off-peak pricing window with countdown, plus each answer's cost and cache-hit rate.",
     "detail": "docs/DETAIL.md"
   }
 }

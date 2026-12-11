@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "模型额度",
-    "description": "在左侧栏左下角显示已连接模型的剩余额度，以及 DeepSeek 当前处于峰时还是谷时（含切换倒计时），支持 DeepSeek 账户、DeepSeek API Key 与 ModelGo；并在每条回答下方显示本次费用与缓存命中率。",
+    "description": "在左侧栏左下角显示已连接模型的剩余额度（DeepSeek 账户与 API、ModelGo、Kimi、硅基流动、OpenRouter、小米 MiMo、DeepInfra、MiniMax、智谱、OpenAI、Claude、火山方舟、阿里云百炼等，未连接的不显示），以及 DeepSeek 当前处于峰时还是谷时（含切换倒计时）；并在每条回答下方显示本次费用与缓存命中率。",
     "detail": "docs/DETAIL.md"
   }
 }

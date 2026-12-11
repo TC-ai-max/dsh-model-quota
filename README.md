@@ -10,7 +10,7 @@
 
 ## 功能
 
-- **额度**：DeepSeek 账户余额、DeepSeek API Key 余额、ModelGo 余额；按币种分别汇总，低于阈值高亮提醒。
+- **额度**：显示所有已连接模型的余额——DeepSeek 账户、DeepSeek API、ModelGo、Kimi（Moonshot）、硅基流动、OpenRouter、小米 MiMo、DeepInfra、MiniMax、智谱 GLM、OpenAI、Claude（Anthropic）、火山方舟（豆包）、阿里云百炼（千问）等；按币种分别汇总，低于阈值高亮提醒。**只显示已配置凭据的提供商**，没连接的自动隐藏；平台确实没有余额接口时（如 Gemini、xAI），该行会说明原因而不是消失。
 - **峰谷计价**：胶囊上直接显示 `峰` 或 `谷 · 5折`，展开面板给出当前时段、距下次切换的倒计时与规则说明，内置 2026 年落在工作日的法定节假日。
 - **每条回答的费用**：底部动作行上方多一行小字 `费用 ¥0.0182 · 命中 87.5%`，悬停看明细。
 - **凭据不出 Host**：API Key 只在 Host 进程内读取，浏览器只拿到余额数字与价格表。
@@ -68,10 +68,25 @@
 | DeepSeek 账户 | 已登录的 DSH `deepseekAccount` 服务 | 充值余额 + 赠送余额，按币种汇总 |
 | DeepSeek API | 环境变量 `DEEPSEEK_API_KEY`，请求 `https://api.deepseek.com/user/balance` | 充值、赠送、总余额 |
 | ModelGo | `MODELGO_ACCESS_TOKEN`（`mgpat_` 个人访问令牌），请求 `.../api/openapi/v1/user/balance` | 可用余额与赠送余额 |
+| Kimi（Moonshot） | `MOONSHOT_API_KEY` / `KIMI_API_KEY`，请求 `api.moonshot.cn/v1/users/me/balance` | 可用、现金、代金券 |
+| 硅基流动 SiliconFlow | `SILICONFLOW_API_KEY`，请求 `api.siliconflow.cn/v1/user/info` | 充值余额 + 赠送余额 |
+| OpenRouter | `OPENROUTER_API_KEY`，请求 `openrouter.ai/api/v1/credits` | 总额度 − 已用 |
+| 小米 MiMo | `MIMO_API_KEY` / `XIAOMI_API_KEY`，请求 `api.xiaomimimo.com/v1/platform/balance` | 现金余额 + 赠送余额 |
+| DeepInfra | `DEEPINFRA_API_KEY`，请求 `api.deepinfra.com/v1/me?checklist=true` | Stripe 余额 |
+| MiniMax | `MINIMAX_ADMIN_API_KEY`（Admin Key），请求 `api.minimax.io/v1/admin/balance` | 可用余额 |
+| 智谱 GLM | `ZHIPU_API_KEY`，请求 `open.bigmodel.cn/api/biz/account/query-customer-account-report` | 可用余额 |
+| OpenAI（GPT） | `OPENAI_ADMIN_KEY`（Admin Key），请求 `api.openai.com/v1/organization/costs` | 近 30 天消费（无余额接口） |
+| Claude（Anthropic） | `ANTHROPIC_ADMIN_KEY`（Admin Key），请求 `api.anthropic.com/v1/organizations/cost_report` | 近 30 天消费（接口单位为美分，已折算成美元） |
+| 火山方舟（豆包） | `VOLCENGINE_ACCESS_KEY` + `VOLCENGINE_SECRET_KEY`，按火山签名请求 `QueryBalanceAcct` | 可用余额、现金余额 |
+| 阿里云百炼（千问） | `ALIYUN_ACCESS_KEY_ID` + `ALIYUN_ACCESS_KEY_SECRET`，按阿里云签名请求 `QueryAccountBalance` | 可用余额、现金余额 |
+| Gemini / xAI / Groq / Mistral / Together / 千帆 / 混元 / 星火 | 仅检测连接（对应 `*_API_KEY`） | 标注「该平台未提供余额查询 API」 |
+| 豆包 / 通义 DashScope（只有推理 Key） | 仅检测连接（`ARK_API_KEY` / `DASHSCOPE_API_KEY`） | 标注「需 AccessKey / SecretKey 才能查询余额」 |
 
 没检测到凭据的提供商会自动隐藏；账户未登录显示“未登录”，接口不可用显示“读取失败”，都不影响 DSH 本身。
 
 > ModelGo 的余额 OpenAPI 只接受 `mgpat_` 开头的个人访问令牌；模型调用密钥（`mgk_`）读不到余额。把 `mgpat_` 令牌存成 `MODELGO_API_KEY` 也能被识别。
+
+> OpenAI 与 Anthropic 都没有“预付余额”查询接口：普通推理 Key 在官方就没有可读余额的端点。插件改用组织级 Admin Key 读取用量/消费；没有 Admin Key 时该行会提示补齐，而不是假装成功。
 
 ## 配置
 
@@ -82,6 +97,14 @@ config:
   lowThreshold: 10    # 低于该金额（按钱包币种）高亮提醒
   pollMs: 30000       # 自动刷新间隔，最小 5000
   cacheMs: 10000      # Host 端缓存，0 表示每次都实时读取
+  # providers:        # 可选：改某个提供商的凭据名 / 接口地址，或整个关掉
+  #   moonshot:
+  #     apiKeyEnv: MY_KIMI_KEY        # 单个名字或名字列表
+  #     baseURL: https://api.moonshot.ai   # 海外站
+  #   volcengine:
+  #     accessKeyEnv: MY_VOLC_AK
+  #     secretKeyEnv: MY_VOLC_SK
+  #   zhipu: { enabled: false }
   # pricing:          # 可选：覆盖回答费用的单价（CNY / 百万 tokens，峰时价）
   #   currency: CNY
   #   offPeakDiscount: 0.5
@@ -120,6 +143,13 @@ icon.svg            插件图标
 ## 开发
 
 改动直接生效于 DSH 的 profile 链接目录，重新加载页面即可；Host 端改动需重启 DSH 进程。没有构建步骤，源码即产物（ESM，浏览器端走 DSH 的 `__ModuleLoader__`）。
+
+自测（不联网、不需要真 Key，fetch 与凭据都由桩替代）：
+
+```bash
+node tests/host.test.mjs ./index.js      # 各提供商解析、签名头、凭据缺失时隐藏
+node tests/client.test.mjs ./client.js   # 面板渲染：余额、消费、无接口提示、错误行
+```
 
 ## License
 

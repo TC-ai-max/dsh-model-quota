@@ -39,6 +39,11 @@ const MESSAGES = {
     updated: '更新于 {time}',
     auto: '每 {seconds} 秒刷新',
     empty: '未检测到已连接的模型提供商',
+    providers: '模型提供商',
+    noBalanceApi: '该平台未提供余额查询 API',
+    needsAdminKey: '该 Key 不是管理员 Key，查不到用量',
+    needsAkSk: '需 AccessKey / SecretKey 才能查询余额',
+    spend30d: '近 30 天消费 {amount}',
     balance: '余额',
     bonus: '赠送',
     low: '余额偏低',
@@ -80,6 +85,11 @@ const MESSAGES = {
     updated: 'Updated {time}',
     auto: 'Every {seconds}s',
     empty: 'No connected model provider',
+    providers: 'Providers',
+    noBalanceApi: 'This platform has no balance API',
+    needsAdminKey: 'Not an admin key; usage is unreadable',
+    needsAkSk: 'Requires AccessKey / SecretKey to read balance',
+    spend30d: 'Spent in 30 days: {amount}',
     balance: 'Balance',
     bonus: 'Bonus',
     low: 'Low balance',
@@ -134,6 +144,7 @@ const CSS = `
 .mq-rule{margin-top:3px;font-size:10px;line-height:1.5;color:var(--dsw-alias-label-tertiary)}
 .mq-rule strong{font-weight:600;color:var(--dsw-alias-label-secondary)}
 .mq-rule-muted{margin-top:4px;font-size:9px;line-height:1.4;color:var(--dsw-alias-label-tertiary);opacity:.85}
+.mq-providers-title{margin:9px 0 0;padding-top:7px;font-size:10px;font-weight:600;letter-spacing:.04em;color:var(--dsw-alias-label-tertiary);border-top:1px solid var(--dsw-alias-border-l2,rgba(0,0,0,.08))}
 .mq-provider{padding:9px 0}
 .mq-provider + .mq-provider{border-top:1px solid var(--dsw-alias-border-l2,rgba(0,0,0,.08))}
 .mq-provider-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
@@ -694,11 +705,14 @@ function QuotaAction(props) {
   const summary = primaryWallet !== null
     ? formatMoney(primaryWallet.total, primaryWallet.currency)
     : phase === 'loading' ? '···' : '—'
-  const extra = Math.max(0, connected.length - 1)
+  const extra = Math.max(0, providers.filter((provider) => provider.status === 'ok').length - 1)
   const dotClass = phase === 'error' ? ' mq-dot-error' : low ? ' mq-dot-low' : ' mq-dot-ok'
   const providerName = (provider) => provider.id === 'deepseek-account'
     ? t('account')
     : provider.id === 'deepseek-official' ? t('api') : provider.label
+  const noteText = (note) => note === 'needs-admin-key'
+    ? t('needsAdminKey')
+    : note === 'needs-aksk' ? t('needsAkSk') : t('noBalanceApi')
 
   const pricing = pricingAt(now)
   const phaseLabel = pricing.peak ? t('peak') : t('offPeak')
@@ -795,31 +809,40 @@ function QuotaAction(props) {
         : phase === 'error'
           ? t('error') + (error.length > 0 ? '：' + error : '')
           : t('empty'))
-      : providers.map((provider) => React.createElement('div', {
-        className: 'mq-provider',
-        key: provider.id,
-      },
-      React.createElement('div', { className: 'mq-provider-head' },
-        React.createElement('span', { className: 'mq-provider-name' }, providerName(provider)),
+      : React.createElement('div', null,
+        React.createElement('div', { className: 'mq-providers-title' }, t('providers')),
+        providers.map((provider) => React.createElement('div', {
+          className: 'mq-provider',
+          key: provider.id,
+        },
+        React.createElement('div', { className: 'mq-provider-head' },
+          React.createElement('span', { className: 'mq-provider-name' }, providerName(provider)),
+          provider.status === 'ok' || provider.status === 'unsupported'
+            ? null
+            : React.createElement('span', {
+              className: 'mq-tag' + (provider.status === 'error' ? ' mq-tag-error' : ''),
+            }, provider.status === 'signed-out' ? t('signedOut') : t('error')),
+        ),
         provider.status === 'ok'
-          ? null
-          : React.createElement('span', {
-            className: 'mq-tag' + (provider.status === 'error' ? ' mq-tag-error' : ''),
-          }, provider.status === 'signed-out' ? t('signedOut') : t('error')),
-      ),
-      provider.status === 'ok'
-        ? provider.wallets.map((wallet) => React.createElement('div', { key: wallet.currency },
-          React.createElement('div', { className: 'mq-wallet' },
-            React.createElement('span', {
-              className: 'mq-wallet-amount' + (Number(wallet.total) <= threshold ? ' mq-low-text' : ''),
-            }, formatMoney(wallet.total, wallet.currency)),
-            React.createElement('span', { className: 'mq-wallet-sub' },
-              Number(wallet.bonus) > 0 ? t('bonus') + ' ' + formatMoney(wallet.bonus, wallet.currency) : '',
+          ? provider.wallets.map((wallet) => React.createElement('div', { key: wallet.currency },
+            React.createElement('div', { className: 'mq-wallet' },
+              React.createElement('span', {
+                className: 'mq-wallet-amount' + (Number(wallet.total) <= threshold ? ' mq-low-text' : ''),
+              }, formatMoney(wallet.total, wallet.currency)),
+              React.createElement('span', { className: 'mq-wallet-sub' },
+                Number(wallet.bonus) > 0 ? t('bonus') + ' ' + formatMoney(wallet.bonus, wallet.currency) : '',
+              ),
             ),
-          ),
-        ))
-        : React.createElement('div', { className: 'mq-note mq-note-error' }, provider.error || t('error')),
-      ))
+          ))
+          : provider.status === 'unsupported'
+            ? React.createElement('div', { className: 'mq-note' }, noteText(provider.note))
+            : React.createElement('div', { className: 'mq-note mq-note-error' }, provider.error || t('error')),
+        provider.spend === undefined || provider.spend === null
+          ? null
+          : React.createElement('div', { className: 'mq-wallet-sub' },
+            t('spend30d', { amount: formatMoney(provider.spend.amount, provider.spend.currency) })),
+        )),
+      )
     ,
     low ? React.createElement('div', { className: 'mq-alert' }, '⚠ ' + t('low')) : null,
     React.createElement('div', { className: 'mq-foot' },
