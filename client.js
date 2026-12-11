@@ -59,6 +59,23 @@ const MESSAGES = {
     answerHitLine: '缓存命中 {percent}%（{hit} / 输入 {input} tokens，输出 {output} tokens）',
     answerHitUnknown: '无缓存命中数据',
     answerRouteLine: '计费时段：{period} · {model}',
+    answerUnpriced: '未定价',
+    cacheLow: '命中偏低',
+    cacheLowHint: '缓存命中 {percent}% 低于 {threshold}%：前缀不稳定、上下文被裁剪、系统提示变动都会拉低命中',
+    cacheSaving: '若命中提到 90%，本回答约可省 {amount}',
+    priceChecked: '价格表更新于 {date}',
+    priceStale: '价格表 {days} 天未更新，费用仅供参考',
+    spendTitle: '本地消费',
+    spendToday: '今日 {amount}',
+    spendMonth: '本月 {amount}',
+    spendEmpty: '还没有本地消费记录，回答一次后开始累计',
+    spendTurns: '{turns} 次回答',
+    daysLeft: '预计还能用 {days} 天（近 3 日均耗 {amount}）',
+    daysLeftFlat: '近 3 日几乎无消费，暂不估算可用天数',
+    advicePeakSoon: '{duration}后进入峰时，长任务现在跑更划算',
+    adviceOffSoon: '{duration}后进入谷时 · 5 折，可以等等再跑',
+    advicePeak: '当前峰时计价；长任务可等到 {time} 之后的谷时',
+    adviceOff: '谷时 5 折计价中',
   },
   en: {
     title: 'Model quota',
@@ -105,6 +122,23 @@ const MESSAGES = {
     answerHitLine: 'Cache hit {percent}% ({hit} / {input} input tokens, {output} output tokens)',
     answerHitUnknown: 'No cache-hit data',
     answerRouteLine: 'Billing window: {period} · {model}',
+    answerUnpriced: 'Unpriced',
+    cacheLow: 'Low hit',
+    cacheLowHint: 'Cache hit {percent}% is below {threshold}%: an unstable prefix, trimmed context or changed system prompt all lower it',
+    cacheSaving: 'At 90% hit this answer would cost about {amount} less',
+    priceChecked: 'Price table updated {date}',
+    priceStale: 'Price table is {days} days old; costs are indicative',
+    spendTitle: 'Local spend',
+    spendToday: 'Today {amount}',
+    spendMonth: 'This month {amount}',
+    spendEmpty: 'No local spend yet; the first answer starts the ledger',
+    spendTurns: '{turns} answers',
+    daysLeft: 'About {days} days left (avg {amount}/day over 3 days)',
+    daysLeftFlat: 'Little spending in 3 days; no estimate',
+    advicePeakSoon: 'Peak starts in {duration}; start long runs now',
+    adviceOffSoon: 'Off-peak (50%) starts in {duration}; you may want to wait',
+    advicePeak: 'Billed at peak now; defer long runs until {time}',
+    adviceOff: 'Off-peak 50% is active',
   },
 }
 
@@ -188,6 +222,7 @@ function formatMoney(value, currency) {
 const FALLBACK_PRICING = {
   currency: 'CNY',
   offPeakDiscount: 0.5,
+  checkedAt: '2026-12-08',
   models: {
     'deepseek-flash': { cacheHit: 0.04, cacheMiss: 2, output: 8 },
     'deepseek-v4-pro': { cacheHit: 0.3, cacheMiss: 9, output: 27 },
@@ -198,16 +233,39 @@ const MODEL_ALIASES = {
   'deepseek-v4-flash-vision-exp': 'deepseek-flash',
   'deepseek-v4-pro-0813': 'deepseek-v4-pro',
 }
+const SPEND_ROUTE = '/dsh-model-quota/spend'
 const ANSWER_CSS = `
 .mq-answer{display:flex;align-items:center;gap:5px;min-width:0;margin-bottom:-10px;font-size:10px;line-height:1.4;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums}
 .mq-answer-label{opacity:.72}
 .mq-answer-value{font-weight:600;color:var(--dsw-alias-label-secondary)}
 .mq-answer-sep{opacity:.45}
 `
+const EXTRA_CSS = `
+.mq-answer-warn{margin-left:2px;color:var(--dsw-alias-state-warn-primary,#f59e0b)}
+.mq-tag-warn{color:var(--dsw-alias-state-warn-primary,#f59e0b);font-weight:600}
+.mq-advice{margin-top:5px;font-size:10px;line-height:1.45;color:var(--dsw-alias-label-secondary)}
+.mq-advice-peak{color:var(--dsw-alias-state-warn-primary,#f59e0b)}
+.mq-spend{padding:9px 0 2px}
+.mq-spend-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+.mq-spend-title{font-size:10px;font-weight:600;letter-spacing:.04em;color:var(--dsw-alias-label-tertiary)}
+.mq-spend-now{font-size:10px;color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums}
+.mq-bars{display:flex;align-items:flex-end;gap:2px;height:28px;margin-top:6px}
+.mq-bar{flex:1 1 0;min-width:2px;background:var(--dsw-alias-brand-primary,#4d6bfe);opacity:.45;border-radius:1px}
+.mq-bar:hover{opacity:.85}
+.mq-model-rank{display:flex;flex-wrap:wrap;gap:3px 8px;margin-top:5px;font-size:10px;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums}
+.mq-spend-meta{margin-top:4px;font-size:10px;color:var(--dsw-alias-label-tertiary)}
+`
 
 let pricingCache = FALLBACK_PRICING
 let pricingSettled = false
 let pricingRequest = null
+let cacheWarnBelow = 0.6
+let pricingStaleDays = 30
+
+const clampUnit = (value, fallback) => {
+  const number = Number(value)
+  return Number.isFinite(number) && number >= 0 && number <= 1 ? number : fallback
+}
 
 function normalizePricing(raw) {
   if (raw === null || typeof raw !== 'object') return FALLBACK_PRICING
@@ -222,9 +280,13 @@ function normalizePricing(raw) {
     models[id] = { cacheHit, cacheMiss, output }
   }
   const discount = Number(raw.offPeakDiscount)
+  const checkedAt = /^\d{4}-\d{2}-\d{2}$/.test(String(raw.checkedAt ?? ''))
+    ? String(raw.checkedAt)
+    : FALLBACK_PRICING.checkedAt
   return {
     currency: raw.currency === 'USD' ? 'USD' : 'CNY',
     offPeakDiscount: Number.isFinite(discount) && discount > 0 && discount <= 1 ? discount : 0.5,
+    checkedAt,
     models,
   }
 }
@@ -240,6 +302,10 @@ function loadPricing() {
     .then((response) => (response.ok ? response.json() : null))
     .then((body) => {
       pricingCache = normalizePricing(body?.pricing)
+      const warn = Number(body?.cacheWarnBelow)
+      if (Number.isFinite(warn) && warn > 0 && warn <= 1) cacheWarnBelow = warn
+      const stale = Number(body?.pricingStaleDays)
+      if (Number.isFinite(stale) && stale >= 1) pricingStaleDays = Math.round(stale)
       pricingSettled = true
       return pricingCache
     })
@@ -268,6 +334,37 @@ function costOf(usage, model, atMs, pricing) {
   const factor = isPeakAt(atMs) ? 1 : pricing.offPeakDiscount
   const amount = ((hit * price.cacheHit) + (miss * price.cacheMiss) + (output * price.output)) * factor / 1_000_000
   return { amount, currency: pricing.currency }
+}
+
+/**
+ * What the same answer would have cost at a 90% prompt-cache hit rate. Only a
+ * prompt-cache miss is repriced; output tokens are not cacheable, so they stay
+ * untouched. Returns null when the answer is already at or above that rate.
+ */
+function cacheSavingOf(usage, model, atMs, pricing) {
+  const price = priceFor(pricing, model)
+  if (price === null) return null
+  const hit = Number(usage.cacheReadTokens ?? 0)
+  const miss = Number(usage.uncachedInputTokens ?? 0) + Number(usage.cacheWriteTokens ?? 0)
+  const output = Number(usage.outputTokens ?? 0)
+  const prompt = hit + miss
+  if (!(prompt > 0)) return null
+  const factor = isPeakAt(atMs) ? 1 : pricing.offPeakDiscount
+  const current = ((hit * price.cacheHit) + (miss * price.cacheMiss) + (output * price.output)) * factor / 1_000_000
+  const target = ((prompt * 0.9 * price.cacheHit) + (prompt * 0.1 * price.cacheMiss) + (output * price.output)) * factor / 1_000_000
+  return current > target ? current - target : null
+}
+
+let sessionKeyCache = ''
+/** Stable per-page id prefix, so the same answer is never recorded twice. */
+function sessionKey() {
+  if (sessionKeyCache.length > 0) return sessionKeyCache
+  try {
+    sessionKeyCache = (window.location.pathname + window.location.search).slice(0, 120)
+  } catch (error) {
+    sessionKeyCache = 'session'
+  }
+  return sessionKeyCache.length > 0 ? sessionKeyCache : 'session'
 }
 
 function formatCost(amount, currency) {
@@ -406,7 +503,7 @@ function TurnCostRow(props) {
     if (document.querySelector('style[data-dsh-model-quota-answer]') !== null) return undefined
     const style = document.createElement('style')
     style.setAttribute('data-dsh-model-quota-answer', '')
-    style.textContent = ANSWER_CSS
+    style.textContent = ANSWER_CSS + EXTRA_CSS
     document.head.appendChild(style)
     return undefined
   }, [])
@@ -430,18 +527,60 @@ function TurnCostRow(props) {
   if (model === null && modelList.length > 0) model = modelList[modelList.length - 1]
   const cost = hasUsage ? costOf(usage, model, atMs || Date.now(), pricing) : null
   const percent = hasUsage ? hitShare(usage) : null
-  const costText = cost === null ? t('dash') : formatCost(cost.amount, cost.currency)
+  const costText = cost === null ? (hasUsage ? t('answerUnpriced') : t('dash')) : formatCost(cost.amount, cost.currency)
   const hitText = percent === null ? t('dash') : percent.toFixed(1).replace(/\.0$/, '') + '%'
   const inputTokens = usage.uncachedInputTokens + usage.cacheReadTokens + usage.cacheWriteTokens
+  const warnBelow = clampUnit(cacheWarnBelow, 0.6) * 100
+  const cacheLow = hasUsage && percent !== null && percent < warnBelow
+  const saving = cacheLow ? cacheSavingOf(usage, model, atMs || Date.now(), pricing) : null
+  // Record this answer once. sessionStorage stops a remount from posting again;
+  // the Host deduplicates by id even when storage is unavailable.
+  React.useEffect(() => {
+    if (!hasUsage || cost === null) return
+    const at = atMs || Date.now()
+    const id = sessionKey() + ':' + turn + ':' + Math.round(cost.amount * 1e8)
+    try {
+      const sent = 'mq-spend:' + id
+      if (window.sessionStorage.getItem(sent) === '1') return
+      window.sessionStorage.setItem(sent, '1')
+    } catch (error) {
+      // Private-mode storage can throw; the Host deduplicates by id anyway.
+    }
+    fetch(SPEND_ROUTE, {
+      method: 'POST',
+      headers: { 'x-dsh-model-quota': '1', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        id,
+        at,
+        model: model ?? 'unknown',
+        currency: cost.currency,
+        amount: cost.amount,
+        peak: isPeakAt(at),
+        hit: percent === null ? null : percent,
+        input: inputTokens,
+        output: usage.outputTokens,
+      }),
+    }).catch(() => {})
+  }, [cost === null ? '' : cost.amount, turn, atMs, hasUsage, model])
   const titleLines = []
-  if (cost === null) titleLines.push(t('answerCostUnknown'))
-  else titleLines.push(t('answerCostLine', { cost: formatCost(cost.amount, cost.currency) }))
+  if (cost === null) {
+    if (hasUsage) titleLines.push(t('answerUnpriced'))
+  } else {
+    titleLines.push(t('answerCostLine', { cost: formatCost(cost.amount, cost.currency) }))
+  }
   if (percent === null) titleLines.push(t('answerHitUnknown'))
   else titleLines.push(t('answerHitLine', {
     percent: percent.toFixed(1).replace(/\.0$/, ''),
     hit: countText(usage.cacheReadTokens),
     input: countText(inputTokens),
     output: countText(usage.outputTokens),
+  }))
+  if (cacheLow) titleLines.push(t('cacheLowHint', {
+    percent: percent.toFixed(1).replace(/\.0$/, ''),
+    threshold: Math.round(warnBelow),
+  }))
+  if (saving !== null && cost !== null) titleLines.push(t('cacheSaving', {
+    amount: formatCost(saving, cost.currency),
   }))
   if (model !== null) titleLines.push(t('answerRouteLine', {
     period: isPeakAt(atMs || Date.now()) ? t('peak') : t('offPeak'),
@@ -463,6 +602,7 @@ function TurnCostRow(props) {
   React.createElement('span', { className: 'mq-answer-sep' }, '·'),
   React.createElement('span', { className: 'mq-answer-label' }, t('hitLabel')),
   React.createElement('span', { className: 'mq-answer-value' }, hitText),
+  cacheLow ? React.createElement('span', { className: 'mq-answer-warn', title: t('cacheLow') }, '⚠') : null,
   )
 }
 
@@ -638,7 +778,7 @@ function QuotaAction(props) {
   React.useEffect(() => {
     const style = document.createElement('style')
     style.setAttribute('data-dsh-model-quota', '')
-    style.textContent = CSS
+    style.textContent = CSS + EXTRA_CSS
     document.head.appendChild(style)
     return () => style.remove()
   }, [])
@@ -714,6 +854,33 @@ function QuotaAction(props) {
     ? t('needsAdminKey')
     : note === 'needs-aksk' ? t('needsAkSk') : t('noBalanceApi')
 
+  // Local ledger and price freshness travel with the same status payload, so
+  // the panel can say how stale the table is and how long the balance lasts.
+  const priceTable = normalizePricing(data?.pricing)
+  const spend = data?.spend !== null && typeof data?.spend === 'object' ? data.spend : null
+  const spendCurrency = priceTable.currency
+  const spendBucket = spend?.currencies !== null && typeof spend?.currencies === 'object'
+    ? spend.currencies[spendCurrency] ?? null
+    : null
+  const burn = Number(spend?.burn?.[spendCurrency]) || 0
+  const daysLeft = primaryWallet !== null && burn > 0
+    && (primaryWallet.currency ?? spendCurrency) === spendCurrency
+    ? Math.floor(Number(primaryWallet.total) / burn)
+    : null
+  const checkedAt = /^\d{4}-\d{2}-\d{2}$/.test(String(data?.pricing?.checkedAt ?? ''))
+    ? String(data.pricing.checkedAt)
+    : FALLBACK_PRICING.checkedAt
+  const checkedMs = Date.parse(checkedAt + 'T00:00:00+08:00')
+  const priceDays = Number.isFinite(checkedMs) ? Math.max(0, Math.floor((now - checkedMs) / 86400000)) : 0
+  const staleAfter = Math.max(1, Math.round(Number(data?.pricingStaleDays ?? pricingStaleDays) || 30))
+  const priceStale = priceDays >= staleAfter
+  const series = Array.isArray(spend?.daily) ? spend.daily : []
+  const bars = series.slice(-14)
+  const barMax = series.reduce((max, row) => Math.max(max, Number(row?.[spendCurrency]) || 0), 0)
+  const topModels = Array.isArray(spend?.models)
+    ? spend.models.filter((model) => model.currency === spendCurrency).slice(0, 3)
+    : []
+
   const pricing = pricingAt(now)
   const phaseLabel = pricing.peak ? t('peak') : t('offPeak')
   const phaseBadge = (pricing.peak ? t('peakShort') : t('offPeakShort'))
@@ -732,6 +899,15 @@ function QuotaAction(props) {
       time: formatClock(pricing.nextAt),
       duration: durationText(pricing.msUntilSwitch),
     })
+  const soon = pricing.nextAt !== null && pricing.msUntilSwitch !== null
+    && pricing.msUntilSwitch <= 15 * MINUTE_MS
+  const advice = soon
+    ? (pricing.nextPeak
+      ? t('advicePeakSoon', { duration: durationText(pricing.msUntilSwitch) })
+      : t('adviceOffSoon', { duration: durationText(pricing.msUntilSwitch) }))
+    : (pricing.peak
+      ? t('advicePeak', { time: pricing.nextAt === null ? '—' : formatClock(pricing.nextAt) })
+      : t('adviceOff'))
 
   const buttonProps = {
     ref: buttonRef,
@@ -776,6 +952,12 @@ function QuotaAction(props) {
     },
     React.createElement('div', { className: 'mq-head' },
       React.createElement('span', { className: 'mq-head-title' }, t('title')),
+      priceStale
+        ? React.createElement('span', {
+          className: 'mq-tag mq-tag-warn',
+          title: t('priceStale', { days: priceDays }),
+        }, '⚠ ' + priceDays + 'd')
+        : null,
       React.createElement('button', {
         type: 'button',
         className: 'mq-refresh' + (busy ? ' mq-spin' : ''),
@@ -791,6 +973,9 @@ function QuotaAction(props) {
           phaseLabel + (pricing.peak ? '' : ' · ' + t('halfPrice'))),
       ),
       React.createElement('div', { className: 'mq-pricing-line' }, nextText),
+      React.createElement('div', {
+        className: 'mq-advice' + (pricing.peak ? ' mq-advice-peak' : ''),
+      }, advice),
       React.createElement('div', { className: 'mq-rule' },
         React.createElement('strong', null, t('peak') + '：'), t('peakRule')),
       React.createElement('div', { className: 'mq-rule' },
@@ -799,7 +984,45 @@ function QuotaAction(props) {
         (pricing.covered
           ? t('holidayCovered', { year: pricing.year })
           : t('holidayEstimate', { year: pricing.year }))
-        + ' · ' + t('beijingTime', { time: formatClock(now) })),
+        + ' · ' + t('beijingTime', { time: formatClock(now) })
+        + ' · ' + t('priceChecked', { date: checkedAt })
+        + (priceStale ? '（' + t('priceStale', { days: priceDays }) + '）' : '')),
+    ),
+    React.createElement('div', { className: 'mq-spend' },
+      React.createElement('div', { className: 'mq-spend-head' },
+        React.createElement('span', { className: 'mq-spend-title' }, t('spendTitle')),
+        spendBucket !== null
+          ? React.createElement('span', { className: 'mq-spend-now' },
+            t('spendToday', { amount: formatMoney(spendBucket.today, spendCurrency) })
+            + ' · '
+            + t('spendMonth', { amount: formatMoney(spendBucket.month, spendCurrency) }))
+          : null,
+      ),
+      spend === null || Number(spend.turns) === 0
+        ? React.createElement('div', { className: 'mq-note' }, t('spendEmpty'))
+        : React.createElement('div', null,
+          React.createElement('div', { className: 'mq-bars' },
+            bars.map((row, index) => React.createElement('div', {
+              key: row.date ?? index,
+              className: 'mq-bar',
+              title: String(row.date ?? '') + ' · ' + formatMoney(Number(row[spendCurrency]) || 0, spendCurrency),
+              style: {
+                height: Math.max(2, Math.round(((Number(row[spendCurrency]) || 0) / (barMax || 1)) * 26)) + 'px',
+              },
+            }))),
+          topModels.length === 0
+            ? null
+            : React.createElement('div', { className: 'mq-model-rank' },
+              topModels.map((model) => React.createElement('span', {
+                key: model.model + model.currency,
+                className: 'mq-model-row',
+              }, model.model + ' · ' + formatMoney(model.amount, model.currency)))),
+          React.createElement('div', { className: 'mq-spend-meta' },
+            t('spendTurns', { turns: spend.turns })
+            + (daysLeft === null
+              ? (burn > 0 ? ' · ' + t('daysLeftFlat') : '')
+              : ' · ' + t('daysLeft', { days: daysLeft, amount: formatMoney(burn, spendCurrency) }))),
+        ),
     ),
     providers.length === 0
       ? React.createElement('div', {

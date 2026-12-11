@@ -61,6 +61,15 @@ const MESSAGES = {
   beijingTime: '{time}', nextSwitch: '{period} {time} {duration}', noSwitch: '暂无切换',
   durationDays: '{days}', durationHours: '{hours}', durationMinutes: '{minutes}',
   peakShort: '峰', offPeakShort: '谷', dash: '—', close: '关闭',
+  priceChecked: '价格表更新于 {date}', priceStale: '价格表 {days} 天未更新',
+  spendTitle: '本地消费', spendToday: '今日 {amount}', spendMonth: '本月 {amount}',
+  spendEmpty: '还没有本地消费记录', spendTurns: '{turns} 次回答',
+  daysLeft: '预计还能用 {days} 天（近 3 日均耗 {amount}）', daysLeftFlat: '近 3 日几乎无消费',
+  advicePeakSoon: '峰', adviceOffSoon: '谷', advicePeak: '峰 {time}', adviceOff: '谷时 5 折计价中',
+  costLabel: '费用', hitLabel: '命中', answerUnpriced: '未定价',
+  answerCostLine: '本回答费用 {cost}', answerHitLine: '缓存命中 {percent}%',
+  answerHitUnknown: '无缓存命中数据', answerRouteLine: '计费时段：{period} · {model}',
+  cacheLow: '命中偏低', cacheLowHint: '命中 {percent}% 低于 {threshold}%', cacheSaving: '可省 {amount}',
 }
 const t = (key, params) => {
   const template = MESSAGES[key] ?? key
@@ -117,6 +126,77 @@ check('ark ak/sk note', flat.includes('需 AccessKey / SecretKey 才能查询余
 check('error row', flat.includes('HTTP 429'), flat)
 check('six provider rows', classes.filter((name) => name.split(' ').includes('mq-provider')).length === 6,
   classes.filter((name) => name.split(' ').includes('mq-provider')).length)
+
+// Second render: local ledger, days left, and a stale price table.
+{
+  const ledger = {
+    ...fixture,
+    pricing: { currency: 'CNY', offPeakDiscount: 0.5, checkedAt: '2026-01-01', models: {} },
+    cacheWarnBelow: 0.6,
+    pricingStaleDays: 30,
+    spend: {
+      turns: 2,
+      currencies: { CNY: { today: 0.5, month: 1.5, days7: 1.5, days30: 1.5, all: 1.5, turns: 2 } },
+      burn: { CNY: 0.25 },
+      daily: [{ date: '2026-12-10', CNY: 0.5 }, { date: '2026-12-11', CNY: 1 }],
+      models: [{ model: 'deepseek-v4-pro', currency: 'CNY', amount: 1.5, turns: 2 }],
+    },
+  }
+  stateIndex = 0
+  statePlan = [ledger, 'ready', '', true, false, Date.now(), { left: 16, bottom: 16, width: 320 }]
+  const tree2 = action({ t, wide: true })
+  const texts2 = []
+  const classes2 = []
+  const walk2 = (node) => {
+    if (node === null || node === undefined || node === false) return
+    if (typeof node === 'string' || typeof node === 'number') { texts2.push(String(node)); return }
+    if (Array.isArray(node)) { node.forEach(walk2); return }
+    if (typeof node === 'object' && node.props !== undefined) {
+      if (typeof node.props.className === 'string') classes2.push(node.props.className)
+      walk2(node.children)
+    }
+  }
+  walk2(tree2)
+  const flat2 = texts2.join(' | ')
+  check('spend section', flat2.includes('本地消费'), flat2)
+  check('today total', flat2.includes('今日 ¥0.5'), flat2)
+  check('month total', flat2.includes('本月 ¥1.5'), flat2)
+  check('days left estimate', flat2.includes('预计还能用 24 天'), flat2)
+  check('top model row', flat2.includes('deepseek-v4-pro · ¥1.5'), flat2)
+  check('stale price badge', classes2.some((name) => name.includes('mq-tag-warn')), classes2)
+  check('price checked date', flat2.includes('2026-01-01'), flat2)
+  check('spend bars rendered', classes2.filter((name) => name === 'mq-bar').length === 2,
+    classes2.filter((name) => name === 'mq-bar').length)
+}
+
+// Third render: the answer row flags a low cache-hit rate for a priced model.
+{
+  const row = components['conversation.chat.turnTail:model-quota-answer-cost']
+  stateIndex = 0
+  statePlan = []
+  const tree3 = row({
+    t,
+    turn: { turn: 3 },
+    useChat: () => '1~1700000000000~turn~900~100~0~200~1200~deepseek-v4-pro',
+  })
+  const texts3 = []
+  const classes3 = []
+  const walk3 = (node) => {
+    if (node === null || node === undefined || node === false) return
+    if (typeof node === 'string' || typeof node === 'number') { texts3.push(String(node)); return }
+    if (Array.isArray(node)) { node.forEach(walk3); return }
+    if (typeof node === 'object' && node.props !== undefined) {
+      if (typeof node.props.className === 'string') classes3.push(node.props.className)
+      walk3(node.children)
+    }
+  }
+  walk3(tree3)
+  const flat3 = texts3.join(' | ')
+  check('answer row renders cost and hit', flat3.includes('费用') && flat3.includes('¥'), flat3)
+  check('answer row warns on low cache hit', classes3.includes('mq-answer-warn'), classes3)
+  check('answer row title explains the warning', typeof tree3.props.title === 'string'
+    && tree3.props.title.includes('命中'), tree3.props.title)
+}
 
 console.log(failures.length === 0 ? '\nALL PASS' : `\n${failures.length} FAILED`)
 process.exit(failures.length === 0 ? 0 : 1)

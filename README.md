@@ -97,6 +97,10 @@ config:
   lowThreshold: 10    # 低于该金额（按钱包币种）高亮提醒
   pollMs: 30000       # 自动刷新间隔，最小 5000
   cacheMs: 10000      # Host 端缓存，0 表示每次都实时读取
+  cacheWarnBelow: 0.6 # 缓存命中率低于该比例时，回答行给出诊断与可省金额
+  pricingStaleDays: 30 # 价格表超过这么多天就在面板上标「未更新」
+  spendDays: 30       # 本地消费汇总保留的天数（7–90）
+  # dataDir: ~/.dsh/dsh-model-quota   # 消费记录目录，改这里可换位置
   # providers:        # 可选：改某个提供商的凭据名 / 接口地址，或整个关掉
   #   moonshot:
   #     apiKeyEnv: MY_KIMI_KEY        # 单个名字或名字列表
@@ -108,9 +112,11 @@ config:
   # pricing:          # 可选：覆盖回答费用的单价（CNY / 百万 tokens，峰时价）
   #   currency: CNY
   #   offPeakDiscount: 0.5
+  #   checkedAt: '2026-12-08'   # 价格表核对日期
   #   models:
   #     deepseek-flash:  { cacheHit: 0.04, cacheMiss: 2, output: 8 }
   #     deepseek-v4-pro: { cacheHit: 0.3,  cacheMiss: 9, output: 27 }
+  #     my-model:        { cacheHit: 0.1,  cacheMiss: 4, output: 12 }   # 未配置的模型会显示「未定价」
 ```
 
 ## 峰谷计价规则
@@ -122,16 +128,26 @@ config:
 
 价格以 [DeepSeek 官方价格页](https://api-docs.deepseek.com/zh-cn/quick_start/pricing) 为准，内置表核对于 2026-12-08。回答费用按其自身 token 用量计算：`缓存命中 × 命中价 + (未缓存输入 + 缓存写入) × 未命中价 + 输出 × 输出价`，计费时段取该回答完成的时间。命中率 = `缓存命中 ÷ (缓存命中 + 未缓存输入 + 缓存写入)`。
 
+价格表不是永远准的：面板顶部会在超过 `pricingStaleDays` 天后标出「⚠ Nd」，并在规则区写明核对日期；没有配置单价的模型（例如第三方通道上的模型）在回答行显示「未定价」而不是悄悄算成 0。
+
+## 消费记录与诊断
+
+- 每条回答完成时，浏览器把这条回答的费用（含计费时段、命中率、输入/输出 token）POST 到 `/dsh-model-quota/spend`，Host 校验后追加一行 JSON 到 `~/.dsh/dsh-model-quota/spend.jsonl`；同一条回答只会记一次（Host 按 id 去重，浏览器 sessionStorage 再挡一层）。
+- 面板「本地消费」区显示今日 / 本月合计、近 14 天柱状图、消耗最高的三个模型，以及按近 3 日均耗估算的「还能用几天」。
+- 缓存命中率低于 `cacheWarnBelow` 时，该条回答的命中数字后出现 ⚠，悬停给出可能原因（前缀不稳定、上下文被裁剪、系统提示变动）和「若命中提到 90% 可省多少」。
+- 峰谷建议：距切换 15 分钟内会提示「峰时即将开始，长任务现在跑」或「谷时即将开始，5 折」，其余时间提示当前计费时段下长任务值得等到几点。
+- 记录只在本机，不上传；删掉 `spend.jsonl` 即清空历史。
+
 ## 隐私与安全
 
 - API Key 只在 Host 进程内使用，不进响应、不进日志、不下发浏览器。
 - 余额路由是同源 `/dsh-model-quota/status`，要求请求头 `x-dsh-model-quota: 1`，响应带 `Cache-Control: no-store`。
-- 只做只读 GET，不写任何账户状态。
+- 状态路由只读 GET；唯一的写入口是 `/dsh-model-quota/spend`，只接受带同一请求头的 POST，单条上限 8 KB，只写本地消费账本，不改任何账户状态。
 
 ## 目录结构
 
 ```
-index.js            Host 端：同源只读 JSON 路由，聚合余额 + 短时缓存，下发价格表
+index.js            Host 端：同源余额路由 + 本地消费账本（spend.jsonl）+ 短时缓存，下发价格表与汇总
 client.js           浏览器端：sidebar.footer.action 胶囊与面板、conversation.chat.turnTail 费用行
 cordis.patch.yml    bundle patch：insert model-quota 条目
 locale/zh.json      插件详情页文案（中文）
@@ -147,8 +163,8 @@ icon.svg            插件图标
 自测（不联网、不需要真 Key，fetch 与凭据都由桩替代）：
 
 ```bash
-node tests/host.test.mjs ./index.js      # 各提供商解析、签名头、凭据缺失时隐藏
-node tests/client.test.mjs ./client.js   # 面板渲染：余额、消费、无接口提示、错误行
+node tests/host.test.mjs ./index.js      # 各提供商解析、签名头、价格元数据、消费账本去重与汇总
+node tests/client.test.mjs ./client.js   # 面板渲染：余额、消费、无接口提示、过期价标、错误行
 ```
 
 ## License

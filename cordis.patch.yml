@@ -5,3 +5,6 @@
         lowThreshold: 10
         pollMs: 30000
         cacheMs: 10000
+        cacheWarnBelow: 0.6
+        pricingStaleDays: 30
+        spendDays: 30

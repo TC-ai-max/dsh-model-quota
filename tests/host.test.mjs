@@ -1,3 +1,7 @@
+import { EventEmitter } from 'node:events'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const target = pathToFileURL(process.argv[2]).href
@@ -10,8 +14,8 @@ const check = (label, condition, detail) => {
 }
 
 function makeCtx(creds, account) {
-  let route = null
-  const webServer = { register: (definition) => { route = definition; return () => {} } }
+  const routes = new Map()
+  const webServer = { register: (definition) => { routes.set(definition.path, definition); return () => {} } }
   const ctx = {
     webServer,
     get(name) {
@@ -24,14 +28,14 @@ function makeCtx(creds, account) {
       }
       if (name === 'webServer') { return webServer }
       if (name === 'oldWebServer') {
-        return { register: (definition) => { route = definition; return () => {} } }
+        return { register: (definition) => { routes.set(definition.path, definition); return () => {} } }
       }
       if (name === 'deepseekAccount') return account
       return undefined
     },
     effect(fn) { return fn() },
   }
-  return { ctx, getRoute: () => route }
+  return { ctx, getRoute: (path = '/dsh-model-quota/status') => routes.get(path) }
 }
 
 async function run({ creds = new Map(), account, respond }) {
@@ -227,6 +231,80 @@ async function run({ creds = new Map(), account, respond }) {
   mod.apply(ctx, {})
   const response = await getRoute().resource(new Request('http://127.0.0.1/dsh-model-quota/status'))
   check('route rejects missing header', response.status === 403, response.status)
+}
+
+// 12. Pricing metadata survives the payload
+{
+  const { ctx, getRoute } = makeCtx(new Map(), undefined)
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({}) })
+  mod.apply(ctx, {})
+  const response = await getRoute().resource(new Request('http://127.0.0.1/dsh-model-quota/status', {
+    headers: { 'x-dsh-model-quota': '1' },
+  }))
+  const body = await response.json()
+  check('pricing carries checkedAt', body.pricing.checkedAt === '2026-12-08', body.pricing)
+  check('status carries cache threshold', body.cacheWarnBelow === 0.6, body.cacheWarnBelow)
+  check('status carries stale window', body.pricingStaleDays === 30, body.pricingStaleDays)
+}
+
+// 13. Spend ledger: accept once, drop duplicates, aggregate today
+{
+  const dir = mkdtempSync(join(tmpdir(), 'mq-spend-'))
+  const { ctx, getRoute } = makeCtx(new Map(), undefined)
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({}) })
+  mod.apply(ctx, { dataDir: dir })
+  const spendRoute = getRoute('/dsh-model-quota/spend')
+  const now = Date.now()
+  const post = (body, options = {}) => new Promise((resolve) => {
+    const payload = Buffer.from(JSON.stringify(body))
+    const req = new EventEmitter()
+    req.method = options.method ?? 'POST'
+    req.headers = options.noHeader === true
+      ? {}
+      : { 'x-dsh-model-quota': '1', 'content-length': String(payload.length) }
+    req.destroy = () => {}
+    const res = {
+      headersSent: false,
+      statusCode: 0,
+      headers: {},
+      body: '',
+      writeHead(status, headers) {
+        this.statusCode = status
+        this.headers = headers ?? {}
+        this.headersSent = true
+        return this
+      },
+      end(text) {
+        this.body = text ?? ''
+        resolve(res)
+      },
+    }
+    spendRoute.handler(req, res)
+    req.emit('data', payload)
+    req.emit('end')
+  }).then((response) => ({
+    status: response.statusCode,
+    body: response.body.length > 0 ? JSON.parse(response.body) : {},
+  }))
+  const record = { id: 's:1:1', at: now, model: 'deepseek-v4-pro', currency: 'CNY', amount: 0.5, hit: 50, input: 1000, output: 100 }
+  const first = (await post(record)).body
+  const duplicate = (await post(record)).body
+  const invalid = (await post({ id: '', at: now, amount: 1 })).body
+  check('spend record accepted', first.recorded === true, first)
+  check('spend duplicate dropped', duplicate.recorded === false && duplicate.reason === 'duplicate', duplicate)
+  check('spend invalid rejected', invalid.recorded === false && invalid.reason === 'invalid', invalid)
+  const status = await getRoute().resource(new Request('http://127.0.0.1/dsh-model-quota/status', {
+    headers: { 'x-dsh-model-quota': '1' },
+  }))
+  const body = await status.json()
+  check('spend today total', body.spend.currencies.CNY.today === 0.5, body.spend.currencies)
+  check('spend counts one turn', body.spend.turns === 1, body.spend.turns)
+  check('spend daily series length', Array.isArray(body.spend.daily) && body.spend.daily.length === 30, body.spend.daily?.length)
+  check('spend ranked models', body.spend.models[0].model === 'deepseek-v4-pro', body.spend.models)
+  const guard = await post(record, { noHeader: true })
+  check('spend route requires header', guard.status === 403, guard.status)
+  const wrongMethod = await post(record, { method: 'GET' })
+  check('spend route rejects GET', wrongMethod.status === 405, wrongMethod.status)
 }
 
 console.log(failures.length === 0 ? '\nALL PASS' : `\n${failures.length} FAILED`)

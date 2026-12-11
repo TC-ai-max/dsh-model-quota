@@ -18,12 +18,24 @@
  * Host and are never written to the response or logs.
  */
 
+import { appendFile, mkdir, readFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+
 const ROUTE = '/dsh-model-quota/status'
+const SPEND_ROUTE = '/dsh-model-quota/spend'
 const DEFAULT_POLL_MS = 30_000
 const DEFAULT_CACHE_MS = 10_000
 const DEFAULT_LOW_THRESHOLD = 10
+const DEFAULT_CACHE_WARN_BELOW = 0.6
+const DEFAULT_PRICING_STALE_DAYS = 30
+const DEFAULT_SPEND_DAYS = 30
+const DEFAULT_DATA_DIR = join(homedir(), '.dsh', 'dsh-model-quota')
+const SPEND_MAX_LINES = 20_000
+const SPEND_MAX_IDS = 4_000
+const SPEND_MAX_BODY = 8_192
 const REQUEST_TIMEOUT_MS = 9_000
-const USER_AGENT = 'dsh-model-quota/1.2'
+const USER_AGENT = 'dsh-model-quota/1.3'
 
 /**
  * DeepSeek list prices in CNY per million tokens at peak hours, from the
@@ -34,6 +46,9 @@ const USER_AGENT = 'dsh-model-quota/1.2'
 const DEFAULT_PRICING = {
   currency: 'CNY',
   offPeakDiscount: 0.5,
+  // Date the table was last verified against the vendor's page. The browser
+  // shows how old it is, so a stale table never passes for a current one.
+  checkedAt: '2026-12-08',
   models: {
     'deepseek-flash': { cacheHit: 0.04, cacheMiss: 2, output: 8 },
     'deepseek-v4-pro': { cacheHit: 0.3, cacheMiss: 9, output: 27 },
@@ -82,9 +97,13 @@ function sanitizePricing(raw) {
     models[id] = { cacheHit, cacheMiss, output }
   }
   const discount = Number(raw.offPeakDiscount)
+  const checkedAt = /^\d{4}-\d{2}-\d{2}$/.test(String(raw.checkedAt ?? '').trim())
+    ? String(raw.checkedAt).trim()
+    : DEFAULT_PRICING.checkedAt
   return {
     currency: raw.currency === 'USD' ? 'USD' : 'CNY',
     offPeakDiscount: Number.isFinite(discount) && discount > 0 && discount <= 1 ? discount : 0.5,
+    checkedAt,
     models,
   }
 }
@@ -701,11 +720,189 @@ async function readUnsupportedProvider(ctx, config, spec) {
   return { id: spec.id, label: spec.label, status: 'unsupported', note: spec.note }
 }
 
+/*
+ * Local spend ledger. The browser knows each answer's own billing window, so it
+ * posts one record per answer; the Host validates the record, deduplicates by
+ * id, appends one JSON line and aggregates. The file stays on this machine.
+ */
+const BJ_OFFSET_MS = 8 * 60 * 60 * 1000
+const DAY_MS = 24 * 60 * 60 * 1000
+
+const beijingDateKey = (ms) => {
+  const shifted = new Date(ms + BJ_OFFSET_MS)
+  return shifted.getUTCFullYear() + '-'
+    + String(shifted.getUTCMonth() + 1).padStart(2, '0') + '-'
+    + String(shifted.getUTCDate()).padStart(2, '0')
+}
+
+const beijingDayStart = (ms) => {
+  const shifted = new Date(ms + BJ_OFFSET_MS)
+  return Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate()) - BJ_OFFSET_MS
+}
+
+const round8 = (value) => Math.round(value * 1e8) / 1e8
+
+function createSpendStore(config) {
+  const dir = typeof config.dataDir === 'string' && config.dataDir.trim().length > 0
+    ? config.dataDir.trim()
+    : DEFAULT_DATA_DIR
+  const file = join(dir, 'spend.jsonl')
+  let records = null
+  let ids = null
+
+  const load = async () => {
+    if (records !== null) return records
+    let text = ''
+    try {
+      text = await readFile(file, 'utf8')
+    } catch (error) {
+      text = ''
+    }
+    const parsed = []
+    for (const line of text.split('\n')) {
+      const trimmed = line.trim()
+      if (trimmed.length === 0) continue
+      try {
+        const item = JSON.parse(trimmed)
+        if (item !== null && typeof item === 'object' && Number.isFinite(Number(item.amount))) parsed.push(item)
+      } catch (error) {
+        continue
+      }
+    }
+    records = parsed.length > SPEND_MAX_LINES ? parsed.slice(parsed.length - SPEND_MAX_LINES) : parsed
+    ids = new Set()
+    for (const item of records) {
+      if (typeof item.id === 'string') ids.add(item.id)
+    }
+    return records
+  }
+
+  /*
+   * Accept only a well-formed, non-negative cost. One malformed post must not
+   * be able to poison every later total, so anything out of range is dropped.
+   */
+  const sanitize = (body) => {
+    if (body === null || typeof body !== 'object') return null
+    const id = typeof body.id === 'string' ? body.id.trim().slice(0, 200) : ''
+    if (id.length === 0) return null
+    const amount = Number(body.amount)
+    if (!Number.isFinite(amount) || amount < 0 || amount > 1_000_000) return null
+    const at = Number(body.at)
+    if (!Number.isFinite(at) || at <= 0 || at > Date.now() + DAY_MS) return null
+    const numberOrNull = (value) => {
+      const number = Number(value)
+      return Number.isFinite(number) && number >= 0 ? number : null
+    }
+    const hit = numberOrNull(body.hit)
+    return {
+      id,
+      at: Math.round(at),
+      model: typeof body.model === 'string' ? body.model.slice(0, 120) : 'unknown',
+      currency: body.currency === 'USD' ? 'USD' : 'CNY',
+      amount: round8(amount),
+      peak: body.peak === true,
+      hit: hit === null ? null : Math.min(100, hit),
+      input: numberOrNull(body.input) ?? 0,
+      output: numberOrNull(body.output) ?? 0,
+    }
+  }
+
+  const record = async (body) => {
+    const item = sanitize(body)
+    if (item === null) return { recorded: false, reason: 'invalid' }
+    await load()
+    if (ids.has(item.id)) return { recorded: false, reason: 'duplicate' }
+    try {
+      await mkdir(dir, { recursive: true })
+      await appendFile(file, JSON.stringify(item) + '\n', 'utf8')
+    } catch (error) {
+      return { recorded: false, reason: 'write-failed', message: messageOf(error) }
+    }
+    ids.add(item.id)
+    records.push(item)
+    while (ids.size > SPEND_MAX_IDS) {
+      ids.delete(ids.values().next().value)
+    }
+    if (records.length > SPEND_MAX_LINES) records.splice(0, records.length - SPEND_MAX_LINES)
+    return { recorded: true, id: item.id }
+  }
+
+  const summary = async (nowMs, days) => {
+    const list = await load()
+    const today = beijingDateKey(nowMs)
+    const month = today.slice(0, 7)
+    const dayStart = beijingDayStart(nowMs)
+    const currencies = {}
+    const daily = new Map()
+    const models = new Map()
+    for (const item of list) {
+      const at = Number(item.at) || 0
+      const amount = Number(item.amount) || 0
+      const currency = item.currency === 'USD' ? 'USD' : 'CNY'
+      const date = beijingDateKey(at)
+      const bucket = currencies[currency] ?? { today: 0, month: 0, days7: 0, days30: 0, all: 0, turns: 0 }
+      if (date === today) bucket.today += amount
+      if (date.slice(0, 7) === month) bucket.month += amount
+      if (at >= dayStart - 6 * DAY_MS) bucket.days7 += amount
+      if (at >= dayStart - 29 * DAY_MS) bucket.days30 += amount
+      bucket.all += amount
+      bucket.turns += 1
+      currencies[currency] = bucket
+      const dailyKey = date + '|' + currency
+      daily.set(dailyKey, (daily.get(dailyKey) ?? 0) + amount)
+      const modelKey = (item.model || 'unknown') + '|' + currency
+      const model = models.get(modelKey) ?? { model: item.model || 'unknown', currency, amount: 0, turns: 0 }
+      model.amount += amount
+      model.turns += 1
+      models.set(modelKey, model)
+    }
+    for (const bucket of Object.values(currencies)) {
+      for (const key of Object.keys(bucket)) if (key !== 'turns') bucket[key] = round8(bucket[key])
+    }
+    const burn = {}
+    for (const currency of Object.keys(currencies)) {
+      let sum = 0
+      for (let offset = 0; offset < 3; offset += 1) {
+        sum += daily.get(beijingDateKey(dayStart - offset * DAY_MS) + '|' + currency) ?? 0
+      }
+      burn[currency] = round8(sum / 3)
+    }
+    const series = []
+    for (let offset = days - 1; offset >= 0; offset -= 1) {
+      const date = beijingDateKey(dayStart - offset * DAY_MS)
+      const row = { date }
+      for (const currency of Object.keys(currencies)) {
+        row[currency] = round8(daily.get(date + '|' + currency) ?? 0)
+      }
+      series.push(row)
+    }
+    const ranked = [...models.values()]
+      .map((model) => ({ ...model, amount: round8(model.amount) }))
+      .sort((left, right) => right.amount - left.amount)
+      .slice(0, 50)
+    return {
+      generatedAt: new Date(nowMs).toISOString(),
+      days,
+      turns: list.length,
+      currencies,
+      burn,
+      daily: series,
+      models: ranked,
+    }
+  }
+
+  return { record, summary, file }
+}
+
 function apply(ctx, config = {}) {
   const pollMs = clamp(config.pollMs, 5_000, 600_000, DEFAULT_POLL_MS)
   const cacheMs = clamp(config.cacheMs, 0, 600_000, DEFAULT_CACHE_MS)
   const lowThreshold = clamp(config.lowThreshold, 0, 1_000_000_000, DEFAULT_LOW_THRESHOLD)
+  const cacheWarnBelow = clamp(config.cacheWarnBelow, 0, 1, DEFAULT_CACHE_WARN_BELOW)
+  const pricingStaleDays = clamp(config.pricingStaleDays, 1, 365, DEFAULT_PRICING_STALE_DAYS)
+  const spendDays = Math.round(clamp(config.spendDays, 7, 90, DEFAULT_SPEND_DAYS))
   const pricing = sanitizePricing(config.pricing ?? DEFAULT_PRICING)
+  const spend = createSpendStore(config)
 
   let cached = null
   let cachedAt = 0
@@ -727,12 +924,21 @@ function apply(ctx, config = {}) {
       error: messageOf(error),
     }))))
     const providers = settled.filter((provider) => provider !== null && provider !== undefined)
+    let ledger = null
+    try {
+      ledger = await spend.summary(Date.now(), spendDays)
+    } catch (error) {
+      ledger = { error: messageOf(error), turns: 0, currencies: {}, burn: {}, daily: [], models: [] }
+    }
     return {
       generatedAt: new Date().toISOString(),
       refreshMs: pollMs,
       lowThreshold,
+      cacheWarnBelow,
+      pricingStaleDays,
       pricing,
       providers,
+      spend: ledger,
     }
   }
 
@@ -777,6 +983,73 @@ function apply(ctx, config = {}) {
       }
     },
   }), 'model-quota: status route')
+
+  /*
+   * One record per finished answer. The browser computes the amount because it
+   * alone knows the answer's own billing window; the Host only validates it.
+   * A resource route answers GET/HEAD only, so this one is a raw handler: the
+   * record arrives as a small POST body that never reaches a page.
+   */
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: SPEND_ROUTE,
+    handler: async (req, res) => {
+      const send = (status, body) => {
+        const text = JSON.stringify(body)
+        res.writeHead(status, {
+          'content-type': 'application/json; charset=utf-8',
+          'cache-control': 'no-store',
+          'content-length': Buffer.byteLength(text),
+        })
+        res.end(text)
+      }
+      if (req.headers['x-dsh-model-quota'] !== '1') {
+        send(403, { error: 'forbidden' })
+        return
+      }
+      if (req.method !== 'POST') {
+        res.writeHead(405, { allow: 'POST' })
+        res.end()
+        return
+      }
+      const declared = Number(req.headers['content-length'] ?? 0)
+      if (Number.isFinite(declared) && declared > SPEND_MAX_BODY) {
+        send(413, { error: 'payload-too-large' })
+        return
+      }
+      const chunks = []
+      let size = 0
+      const overflow = await new Promise((resolve) => {
+        req.on('data', (chunk) => {
+          size += chunk.length
+          if (size > SPEND_MAX_BODY) {
+            resolve(true)
+            req.destroy()
+            return
+          }
+          chunks.push(chunk)
+        })
+        req.on('end', () => resolve(false))
+        req.on('error', () => resolve(false))
+      })
+      if (overflow) {
+        if (!res.headersSent) send(413, { error: 'payload-too-large' })
+        return
+      }
+      let body = null
+      try {
+        body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      } catch (error) {
+        send(400, { error: 'invalid-json' })
+        return
+      }
+      try {
+        send(200, await spend.record(body))
+      } catch (error) {
+        send(500, { recorded: false, reason: 'error', message: messageOf(error) })
+      }
+    },
+  }), 'model-quota: spend route')
 }
 
 export { apply }
