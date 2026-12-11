@@ -62,6 +62,8 @@ const MESSAGES = {
   durationDays: '{days}', durationHours: '{hours}', durationMinutes: '{minutes}',
   peakShort: '峰', offPeakShort: '谷', dash: '—', close: '关闭',
   priceChecked: '价格表更新于 {date}', priceStale: '价格表 {days} 天未更新',
+  priceAutoSynced: '官方价格表已自动同步', priceAutoPending: '价格表待同步',
+  priceAutoError: '价格自更新失败', priceAutoOff: '价格自动更新已关闭',
   spendTitle: '本地消费', spendToday: '今日 {amount}', spendMonth: '本月 {amount}',
   spendEmpty: '还没有本地消费记录', spendTurns: '{turns} 次回答',
   daysLeft: '预计还能用 {days} 天（近 3 日均耗 {amount}）', daysLeftFlat: '近 3 日几乎无消费',
@@ -135,6 +137,7 @@ check('six provider rows', classes.filter((name) => name.split(' ').includes('mq
     pricing: { currency: 'CNY', offPeakDiscount: 0.5, checkedAt: '2026-01-01', models: {} },
     cacheWarnBelow: 0.6,
     pricingStaleDays: 30,
+    pricingUpdate: { enabled: true, source: 'official', fetchedAt: new Date().toISOString(), error: null },
     spend: {
       turns: 2,
       currencies: {
@@ -171,6 +174,7 @@ check('six provider rows', classes.filter((name) => name.split(' ').includes('mq
   check('second currency month', flat2.includes('本月 ¥1.5 + $0.05'), flat2)
   check('stale price badge', classes2.some((name) => name.includes('mq-tag-warn')), classes2)
   check('price checked date', flat2.includes('2026-01-01'), flat2)
+  check('price auto-sync label', flat2.includes('官方价格表已自动同步'), flat2)
   check('spend bars rendered', classes2.filter((name) => name === 'mq-bar').length === 2,
     classes2.filter((name) => name === 'mq-bar').length)
 }

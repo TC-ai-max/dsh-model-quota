@@ -66,6 +66,10 @@ const MESSAGES = {
     cacheSaving: '若命中提到 90%，本回答约可省 {amount}',
     priceChecked: '价格表更新于 {date}',
     priceStale: '价格表 {days} 天未更新，费用仅供参考',
+    priceAutoSynced: '官方价格表已自动同步',
+    priceAutoPending: '价格表待同步',
+    priceAutoError: '价格自更新失败',
+    priceAutoOff: '价格自动更新已关闭',
     spendTitle: '本地消费',
     spendToday: '今日 {amount}',
     spendMonth: '本月 {amount}',
@@ -130,6 +134,10 @@ const MESSAGES = {
     cacheSaving: 'At 90% hit this answer would cost about {amount} less',
     priceChecked: 'Price table updated {date}',
     priceStale: 'Price table is {days} days old; costs are indicative',
+    priceAutoSynced: 'Official price table auto-synced',
+    priceAutoPending: 'Price table pending sync',
+    priceAutoError: 'Price auto-update failed',
+    priceAutoOff: 'Price auto-update is off',
     spendTitle: 'Local spend',
     spendToday: 'Today {amount}',
     spendMonth: 'This month {amount}',
@@ -929,6 +937,18 @@ function QuotaAction(props) {
   const priceDays = Number.isFinite(checkedMs) ? Math.max(0, Math.floor((now - checkedMs) / 86400000)) : 0
   const staleAfter = Math.max(1, Math.round(Number(data?.pricingStaleDays ?? pricingStaleDays) || 30))
   const priceStale = priceDays >= staleAfter
+  const priceUpdate = data?.pricingUpdate !== null && typeof data?.pricingUpdate === 'object'
+    ? data.pricingUpdate
+    : null
+  const priceSyncLabel = priceUpdate === null
+    ? ''
+    : priceUpdate.enabled === false
+      ? t('priceAutoOff')
+      : priceUpdate.error
+        ? t('priceAutoError')
+        : priceUpdate.source === 'official' || priceUpdate.source === 'official-cache'
+          ? t('priceAutoSynced')
+          : t('priceAutoPending')
   const series = Array.isArray(spend?.daily) ? spend.daily : []
   const bars = series.slice(-14)
   const barMax = series.reduce((max, row) => Math.max(max, Number(row?.[spendCurrency]) || 0), 0)
@@ -1033,13 +1053,17 @@ function QuotaAction(props) {
         React.createElement('strong', null, t('peak') + '：'), t('peakRule')),
       React.createElement('div', { className: 'mq-rule' },
         React.createElement('strong', null, t('offPeak') + '：'), t('offPeakRule')),
-      React.createElement('div', { className: 'mq-rule-muted' },
+      React.createElement('div', {
+        className: 'mq-rule-muted',
+        title: priceUpdate?.error ? t('priceAutoError') + '：' + priceUpdate.error : undefined,
+      },
         (pricing.covered
           ? t('holidayCovered', { year: pricing.year })
           : t('holidayEstimate', { year: pricing.year }))
         + ' · ' + t('beijingTime', { time: formatClock(now) })
         + ' · ' + t('priceChecked', { date: checkedAt })
-        + (priceStale ? '（' + t('priceStale', { days: priceDays }) + '）' : '')),
+        + (priceStale ? '（' + t('priceStale', { days: priceDays }) + '）' : '')
+        + (priceSyncLabel.length > 0 ? ' · ' + priceSyncLabel : '')),
     ),
     React.createElement('div', { className: 'mq-spend' },
       React.createElement('div', { className: 'mq-spend-head' },

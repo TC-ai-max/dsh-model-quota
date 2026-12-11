@@ -12,6 +12,7 @@
 
 - **额度**：显示所有已连接模型的余额——DeepSeek 账户、DeepSeek API、ModelGo、Kimi（Moonshot）、硅基流动、OpenRouter、小米 MiMo、DeepInfra、MiniMax、智谱 GLM、OpenAI、Claude（Anthropic）、火山方舟（豆包）、阿里云百炼（千问）等；按币种分别汇总，低于阈值高亮提醒。**只显示已配置凭据的提供商**，没连接的自动隐藏；平台确实没有余额接口时（如 Gemini、xAI），该行会说明原因而不是消失。
 - **峰谷计价**：胶囊上直接显示 `峰` 或 `谷 · 5折`，展开面板给出当前时段、距下次切换的倒计时与规则说明，内置 2026 年落在工作日的法定节假日。
+- **价格自更新**：Host 每 24 小时从官方文档的 Markdown 镜像同步一次价格表，成功就落盘并在面板标「官方价格表已自动同步」；页面改版导致解析失败时保留上一份好表并标出原因，不会把半张表算进费用。面板的 ↻ 刷新按钮同时触发一次立即重查。
 - **每条回答的费用**：底部动作行上方多一行小字 `费用 ¥0.0182 · 命中 87.5%`，悬停看明细。一轮里用过多个模型时，Host 拿不到各模型的 token 拆分，费用按「最贵的有价模型」给上界并标 `≈`，不会把整轮成本贴到随便一个模型上；价格表里每个模型可以写自己的币种。
 - **凭据不出 Host**：API Key 只在 Host 进程内读取，浏览器只拿到余额数字与价格表。
 
@@ -99,6 +100,11 @@ config:
   cacheMs: 10000      # Host 端缓存，0 表示每次都实时读取
   cacheWarnBelow: 0.6 # 缓存命中率低于该比例时，回答行给出诊断与可省金额
   pricingStaleDays: 30 # 价格表超过这么多天就在面板上标「未更新」
+  # pricingUpdate:     # 价格表自动更新（默认开启）
+  #   enabled: true
+  #   intervalMs: 86400000   # 重新拉取间隔，最小 60000
+  #   url: https://api-docs.deepseek.com/zh-cn/quick_start/pricing.md
+  #   timeoutMs: 8000
   spendDays: 30       # 本地消费汇总保留的天数（7–90）
   # dataDir: ~/.dsh/dsh-model-quota   # 消费记录目录，改这里可换位置
   # providers:        # 可选：改某个提供商的凭据名 / 接口地址，或整个关掉
@@ -131,6 +137,8 @@ config:
 
 价格表不是永远准的：面板顶部会在超过 `pricingStaleDays` 天后标出「⚠ Nd」，并在规则区写明核对日期；没有配置单价的模型（例如第三方通道上的模型）在回答行显示「未定价」而不是悄悄算成 0。
 
+价格表默认自己更新：Host 拉取 `https://api-docs.deepseek.com/zh-cn/quick_start/pricing.md`（官方文档的 Markdown 镜像，无需 Key），按模型表头列解析高峰价与空闲价，并校验两档价格比例；成功后把快照写到 `dataDir/pricing.json`，`checkedAt` 记为同步当天。解析规则不匹配（页面改版）时整次更新作废，继续用上一份好表，面板规则行显示「价格自更新失败」，悬停看原因；把 `pricingUpdate.enabled` 设为 `false` 即可关闭。
+
 一轮对话里换过模型时，快照只记录「用过哪些模型」，不记录各模型分别吃了多少 token。这种情况按该轮所有有价模型里最贵的一个给整轮费用，前面加 `≈`，悬停写明「多模型轮次：按最贵的 X 估算上限」；币种以模型自己的 `currency` 为准，没有就跟随 `pricing.currency`。
 
 ## 消费记录与诊断
@@ -146,11 +154,12 @@ config:
 - API Key 只在 Host 进程内使用，不进响应、不进日志、不下发浏览器。
 - 余额路由是同源 `/dsh-model-quota/status`，要求请求头 `x-dsh-model-quota: 1`，响应带 `Cache-Control: no-store`。
 - 状态路由只读 GET；唯一的写入口是 `/dsh-model-quota/spend`，只接受带同一请求头的 POST，单条上限 8 KB，只写本地消费账本，不改任何账户状态。
+- 价格自更新只发一个匿名 GET 到官方文档页（可换成自己的 `pricingUpdate.url`），不带任何 Key；拉取失败只影响价格表新鲜度。
 
 ## 目录结构
 
 ```
-index.js            Host 端：同源余额路由 + 本地消费账本（按月 spend-YYYY-MM.jsonl）+ 短时缓存，下发价格表与汇总
+index.js            Host 端：同源余额路由 + 本地消费账本（按月 spend-YYYY-MM.jsonl）+ 价格表自动同步（落盘 pricing.json）+ 短时缓存
 client.js           浏览器端：sidebar.footer.action 胶囊与面板、conversation.chat.turnTail 费用行
 cordis.patch.yml    bundle patch：insert model-quota 条目
 locale/zh.json      插件详情页文案（中文）
@@ -166,8 +175,9 @@ icon.svg            插件图标
 自测（不联网、不需要真 Key，fetch 与凭据都由桩替代）：
 
 ```bash
-node tests/host.test.mjs ./index.js      # 各提供商解析、签名头、价格元数据、消费账本去重与汇总
-node tests/client.test.mjs ./client.js   # 面板渲染：余额、消费、无接口提示、过期价标、错误行
+node tests/host.test.mjs ./index.js      # 各提供商解析、签名头、价格元数据、价格自更新解析与回退、消费账本去重与汇总
+node tests/client.test.mjs ./client.js   # 面板渲染：余额、消费、无接口提示、过期价标、同步状态、错误行
+node tests/live-pricing.mjs              # 可选：真的去拉官方价格页，验证解析仍匹配（需要联网）
 ```
 
 ## License

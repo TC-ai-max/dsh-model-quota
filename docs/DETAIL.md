@@ -12,7 +12,14 @@
 - 胶囊上直接显示 `峰` 或 `谷 · 5折`；收起侧栏时在额度下方显示 `峰` / `谷`。
 - 展开面板显示当前时段、距下次切换的倒计时、高峰与谷时规则，以及按北京时间计算的当前时刻。
 - 内置 2026 年落在工作日的法定节假日；未覆盖年份会标注“按工作日估算”。
-- 规则以 [DeepSeek 官方价格页](https://api-docs.deepseek.com/zh-cn/quick_start/pricing) 为准（核对于 2026-10-10）。
+- 规则以 [DeepSeek 官方价格页](https://api-docs.deepseek.com/zh-cn/quick_start/pricing) 为准；价格表默认每天自动同步，见下一节。
+
+## 价格表自更新
+
+- Host 每 24 小时拉取官方文档的 Markdown 镜像 `.../quick_start/pricing.md`（无需 Key），从模型表头行取模型列，从「高峰时段 / 空闲时段」行取两档价格，并用两档比值校验折扣。
+- 解析成功即把快照写入 `dataDir/pricing.json`，`checkedAt` 记为同步当天；重启后先加载最近快照，再按间隔刷新。
+- 页面改版导致任一价格单元格缺失时，整次更新作废，保留上一份好表，面板规则行显示「价格自更新失败」，悬停给出原因。
+- 面板右上角的 ↻ 刷新会同时强制重查一次价格表；`pricingUpdate.enabled: false` 可关闭自动更新（只保留 `pricing` 的静态覆盖）。
 
 ## 数据来源
 
@@ -63,6 +70,11 @@ config:
   #   models:
   #     deepseek-flash:  { cacheHit: 0.04, cacheMiss: 2, output: 8 }
   #     deepseek-v4-pro: { cacheHit: 0.3,  cacheMiss: 9, output: 27 }
+  # pricingUpdate:     # 价格表自动更新（默认开启）
+  #   enabled: true
+  #   intervalMs: 86400000
+  #   url: https://api-docs.deepseek.com/zh-cn/quick_start/pricing.md
+  #   timeoutMs: 8000
 ```
 
 ## 每条回答的费用与缓存命中
@@ -79,6 +91,7 @@ config:
 
 - API Key 只在 Host 进程内读取，浏览器只收到余额数字和币种。
 - 读取余额的 Host 路由为同源 `/dsh-model-quota/status`，要求自定义请求头 `x-dsh-model-quota: 1`，不返回任何凭据。
+- 价格自更新只对官方文档页发一个匿名 GET，不带任何凭据；`pricingUpdate.url` 允许换成自建镜像。
 - 路由响应包含 `Cache-Control: no-store`。
 
 ## 原理

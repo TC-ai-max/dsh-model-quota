@@ -7,4 +7,8 @@
         cacheMs: 10000
         cacheWarnBelow: 0.6
         pricingStaleDays: 30
+        pricingUpdate:
+          enabled: true
+          intervalMs: 86400000
+          timeoutMs: 8000
         spendDays: 30

@@ -18,7 +18,7 @@
  * Host and are never written to the response or logs.
  */
 
-import { appendFile, mkdir, readFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -31,11 +31,18 @@ const DEFAULT_CACHE_WARN_BELOW = 0.6
 const DEFAULT_PRICING_STALE_DAYS = 30
 const DEFAULT_SPEND_DAYS = 30
 const DEFAULT_DATA_DIR = join(homedir(), '.dsh', 'dsh-model-quota')
+// The docs site serves a Markdown mirror of the pricing page; it is far more
+// stable to parse than the rendered HTML and needs no credentials.
+const DEFAULT_PRICING_URL = 'https://api-docs.deepseek.com/zh-cn/quick_start/pricing.md'
+const DEFAULT_PRICING_INTERVAL_MS = 24 * 60 * 60 * 1000
+const DEFAULT_PRICING_TIMEOUT_MS = 8_000
+const PRICING_MAX_BYTES = 512 * 1024
+const PRICING_FILE = 'pricing.json'
 const SPEND_MAX_LINES = 20_000
 const SPEND_MAX_IDS = 4_000
 const SPEND_MAX_BODY = 8_192
 const REQUEST_TIMEOUT_MS = 9_000
-const USER_AGENT = 'dsh-model-quota/1.3.1'
+const USER_AGENT = 'dsh-model-quota/1.4.0'
 
 /**
  * DeepSeek list prices in CNY per million tokens at peak hours, from the
@@ -111,6 +118,242 @@ function sanitizePricing(raw) {
     checkedAt,
     models,
   }
+}
+
+const parsePriceCell = (cell) => {
+  if (typeof cell !== 'string') return NaN
+  const yuan = cell.match(/^([0-9]+(?:\.[0-9]+)?)\s*元/)
+  if (yuan !== null) return Number(yuan[1])
+  const dollar = cell.match(/^\$\s*([0-9]+(?:\.[0-9]+)?)/)
+  return dollar === null ? NaN : Number(dollar[1])
+}
+
+/**
+ * Parse the Markdown mirror of the pricing page. Price rows carry a kind cell
+ * ("cache hit", "cache miss", "output"), a billing window cell (peak / idle)
+ * and then one value per model column named by the header row. The whole
+ * update is rejected when any expected cell is missing, so a layout change can
+ * never quietly produce a half-priced table.
+ */
+function parsePricingMarkdown(text) {
+  if (typeof text !== 'string' || text.length === 0) return null
+  let modelNames = []
+  const peak = { cacheHit: [], cacheMiss: [], output: [] }
+  const idle = { cacheHit: [], cacheMiss: [], output: [] }
+  for (const line of text.split('\n')) {
+    if (!line.includes('|')) continue
+    const cells = line.split('|').map((cell) => cell.trim())
+    if (cells.includes('模型')) {
+      const names = cells.slice(cells.indexOf('模型') + 1)
+        .filter((cell) => cell.length > 0 && cell !== '模型' && !cell.includes(' '))
+        .map((cell) => cell.replace(/\(\d+\)$/, '').trim())
+        .filter((cell) => /^[A-Za-z0-9][\w.\-]*$/.test(cell))
+      if (names.length > 0) modelNames = names
+      continue
+    }
+    const windowIndex = cells.findIndex((cell) => cell === '高峰时段' || cell === '空闲时段')
+    if (windowIndex < 1) continue
+    const kindText = cells[windowIndex - 1] ?? ''
+    const kind = kindText.includes('缓存命中')
+      ? 'cacheHit'
+      : kindText.includes('缓存未命中') ? 'cacheMiss' : kindText.includes('输出') ? 'output' : ''
+    if (kind.length === 0) continue
+    const bucket = cells[windowIndex] === '空闲时段' ? idle : peak
+    bucket[kind] = cells.slice(windowIndex + 1).map(parsePriceCell)
+  }
+  if (modelNames.length === 0) return null
+  const models = {}
+  for (let index = 0; index < modelNames.length; index += 1) {
+    const cacheHit = peak.cacheHit[index]
+    const cacheMiss = peak.cacheMiss[index]
+    const output = peak.output[index]
+    if (![cacheHit, cacheMiss, output].every((price) => Number.isFinite(price) && price >= 0)) return null
+    models[modelNames[index]] = { cacheHit, cacheMiss, output }
+  }
+  // Off-peak is documented as half price; the page's own ratio wins when both
+  // windows are present, and 0.5 stays the fallback.
+  let discount = 0.5
+  const ratios = []
+  for (const kind of ['cacheHit', 'cacheMiss', 'output']) {
+    for (let index = 0; index < modelNames.length; index += 1) {
+      const p = peak[kind][index]
+      const o = idle[kind][index]
+      if (Number.isFinite(p) && Number.isFinite(o) && p > 0) ratios.push(o / p)
+    }
+  }
+  if (ratios.length > 0) {
+    const average = ratios.reduce((sum, value) => sum + value, 0) / ratios.length
+    if (Number.isFinite(average) && average > 0 && average <= 1) discount = Math.round(average * 100) / 100
+  }
+  return { currency: 'CNY', offPeakDiscount: discount, models }
+}
+
+/** Validate a previously persisted auto table without merging the built-in one. */
+function normalizeAutoPricing(raw) {
+  if (raw === null || typeof raw !== 'object') return null
+  const source = raw.models !== null && typeof raw.models === 'object' ? raw.models : null
+  if (source === null) return null
+  const models = {}
+  for (const [id, entry] of Object.entries(source)) {
+    if (entry === null || typeof entry !== 'object') continue
+    const cacheHit = Number(entry.cacheHit)
+    const cacheMiss = Number(entry.cacheMiss)
+    const output = Number(entry.output)
+    if (![cacheHit, cacheMiss, output].every((price) => Number.isFinite(price) && price >= 0)) continue
+    const currency = entry.currency === 'USD' || entry.currency === 'CNY' ? entry.currency : undefined
+    models[id] = currency === undefined
+      ? { cacheHit, cacheMiss, output }
+      : { cacheHit, cacheMiss, output, currency }
+  }
+  if (Object.keys(models).length === 0) return null
+  const discount = Number(raw.offPeakDiscount)
+  const checkedAt = /^\d{4}-\d{2}-\d{2}$/.test(String(raw.checkedAt ?? '').trim())
+    ? String(raw.checkedAt).trim()
+    : undefined
+  return {
+    currency: raw.currency === 'USD' ? 'USD' : 'CNY',
+    offPeakDiscount: Number.isFinite(discount) && discount > 0 && discount <= 1 ? discount : 0.5,
+    ...(checkedAt === undefined ? {} : { checkedAt }),
+    models,
+  }
+}
+
+/**
+ * Keeps the price table current from the official Markdown page: load the last
+ * persisted snapshot, refresh on a timer, persist every success, and fall back
+ * to the built-in/config table with an explicit error instead of guessing.
+ */
+function createPricingUpdater(config, fallbackPricing, onUpdate) {
+  const update = config.pricingUpdate !== null && typeof config.pricingUpdate === 'object'
+    ? config.pricingUpdate
+    : {}
+  const enabled = update.enabled !== false
+  const url = typeof update.url === 'string' && /^https?:\/\//i.test(update.url)
+    ? update.url
+    : DEFAULT_PRICING_URL
+  const intervalMs = Math.round(clamp(update.intervalMs, 60_000, 7 * 24 * 60 * 60 * 1000, DEFAULT_PRICING_INTERVAL_MS))
+  const timeoutMs = Math.round(clamp(update.timeoutMs, 1_000, 30_000, DEFAULT_PRICING_TIMEOUT_MS))
+  const dir = typeof config.dataDir === 'string' && config.dataDir.trim().length > 0
+    ? config.dataDir.trim()
+    : DEFAULT_DATA_DIR
+  const file = join(dir, PRICING_FILE)
+  let table = { ...fallbackPricing }
+  let source = 'builtin'
+  let fetchedAt = 0
+  let lastCheck = 0
+  let lastError = null
+  let inflight = null
+  let ready = null
+
+  const meta = () => ({
+    enabled,
+    source,
+    url,
+    intervalMs,
+    fetchedAt: fetchedAt > 0 ? new Date(fetchedAt).toISOString() : null,
+    lastCheck: lastCheck > 0 ? new Date(lastCheck).toISOString() : null,
+    checkedAt: table.checkedAt ?? null,
+    error: lastError,
+  })
+
+  const adopt = (next, origin, atMs) => {
+    table = next
+    source = origin
+    fetchedAt = atMs
+    lastError = null
+    if (typeof onUpdate === 'function') onUpdate(table, meta())
+  }
+
+  const persist = async () => {
+    try {
+      await mkdir(dir, { recursive: true })
+      await writeFile(file, JSON.stringify({ fetchedAt, source, pricing: table }, null, 2), 'utf8')
+    } catch (error) {
+      // A read-only profile still gets the live table; only the cache is lost.
+    }
+  }
+
+  const readCache = async () => {
+    let text = ''
+    try {
+      text = await readFile(file, 'utf8')
+    } catch (error) {
+      return false
+    }
+    let raw = null
+    try {
+      raw = JSON.parse(text)
+    } catch (error) {
+      return false
+    }
+    const pricing = normalizeAutoPricing(raw?.pricing)
+    const at = Number(raw?.fetchedAt)
+    if (pricing === null || !Number.isFinite(at) || at <= 0 || at > Date.now() + 60_000) return false
+    if (pricing.checkedAt === undefined) pricing.checkedAt = beijingDateKey(at)
+    table = pricing
+    source = 'official-cache'
+    fetchedAt = at
+    return true
+  }
+
+  const refresh = async (force) => {
+    if (!enabled && force !== true) return { skipped: true, reason: 'disabled' }
+    if (inflight !== null) return inflight
+    const now = Date.now()
+    if (force !== true) {
+      if (fetchedAt > 0 && now - fetchedAt < intervalMs) return { skipped: true, reason: 'fresh' }
+      // After a failure, wait a little before trying the network again.
+      if (lastError !== null && lastCheck > 0 && now - lastCheck < Math.min(intervalMs, 10 * 60 * 1000)) {
+        return { skipped: true, reason: 'retry-later' }
+      }
+    }
+    inflight = (async () => {
+      lastCheck = now
+      try {
+        const response = await fetch(url, {
+          headers: {
+            'user-agent': USER_AGENT,
+            accept: 'text/markdown, text/plain;q=0.9, */*;q=0.8',
+          },
+          redirect: 'follow',
+          signal: AbortSignal.timeout(timeoutMs),
+        })
+        if (!response.ok) throw new Error('HTTP ' + response.status)
+        const text = await response.text()
+        if (typeof text !== 'string' || text.length > PRICING_MAX_BYTES) throw new Error('pricing page too large')
+        const parsed = parsePricingMarkdown(text)
+        if (parsed === null) throw new Error('pricing page was not recognized')
+        const at = Date.now()
+        parsed.checkedAt = beijingDateKey(at)
+        adopt(parsed, 'official', at)
+        await persist()
+        return { updated: true, checkedAt: parsed.checkedAt, models: Object.keys(parsed.models).length }
+      } catch (error) {
+        lastError = messageOf(error)
+        if (typeof onUpdate === 'function') onUpdate(table, meta())
+        return { updated: false, error: lastError }
+      } finally {
+        inflight = null
+      }
+    })()
+    return inflight
+  }
+
+  const init = () => {
+    if (ready !== null) return ready
+    ready = (async () => {
+      // A disabled updater keeps the configured table; it does not silently
+      // adopt an old snapshot.
+      if (enabled) {
+        await readCache()
+        await refresh(false)
+      }
+      return meta()
+    })().catch(() => meta())
+    return ready
+  }
+
+  return { table: () => table, meta, refresh, init, intervalMs }
 }
 
 const messageOf = (error) => {
@@ -954,12 +1197,16 @@ function apply(ctx, config = {}) {
   let cachedAt = 0
   let inflight = null
 
-  // A fresh ledger record must not wait out the status cache, or the panel
-  // keeps showing yesterday's total for up to cacheMs after a new answer.
-  const spend = createSpendStore(config, () => {
+  const invalidate = () => {
     cached = null
     cachedAt = 0
-  })
+  }
+
+  // A fresh ledger record must not wait out the status cache, or the panel
+  // keeps showing yesterday's total for up to cacheMs after a new answer. The
+  // same applies when the auto price table lands.
+  const spend = createSpendStore(config, invalidate)
+  const pricingUpdater = createPricingUpdater(config, pricing, invalidate)
 
   const collect = async () => {
     const tasks = [
@@ -989,7 +1236,8 @@ function apply(ctx, config = {}) {
       lowThreshold,
       cacheWarnBelow,
       pricingStaleDays,
-      pricing,
+      pricing: pricingUpdater.table(),
+      pricingUpdate: pricingUpdater.meta(),
       providers,
       spend: ledger,
     }
@@ -998,7 +1246,12 @@ function apply(ctx, config = {}) {
   const read = (force) => {
     if (!force && cached !== null && Date.now() - cachedAt < cacheMs) return Promise.resolve(cached)
     if (inflight !== null) return inflight
-    inflight = collect()
+    inflight = (async () => {
+      // The panel's refresh button also asks for a fresh price check, so a new
+      // vendor price is one click away instead of waiting for the daily timer.
+      if (force) await pricingUpdater.refresh(true).catch(() => null)
+      return collect()
+    })()
       .then((value) => {
         cached = value
         cachedAt = Date.now()
@@ -1105,6 +1358,18 @@ function apply(ctx, config = {}) {
       }
     },
   }), 'model-quota: spend route')
+
+  /*
+   * Price table self-update: adopt the persisted snapshot first, then keep it
+   * current on a timer. The timer is unref'd so it never keeps the Host alive,
+   * and its first tick is the one initialised here.
+   */
+  ctx.effect(() => {
+    void pricingUpdater.init()
+    const timer = setInterval(() => { void pricingUpdater.refresh(false) }, pricingUpdater.intervalMs)
+    if (typeof timer.unref === 'function') timer.unref()
+    return () => clearInterval(timer)
+  })
 }
 
 export { apply }

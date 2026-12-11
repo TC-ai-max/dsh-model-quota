@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, readdirSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -51,7 +51,7 @@ async function run({ creds = new Map(), account, respond }) {
     }
     return { ok: true, status: 200, json: async () => result.body }
   }
-  mod.apply(ctx, {})
+  mod.apply(ctx, { pricingUpdate: { enabled: false } })
   const route = getRoute()
   const request = new Request('http://127.0.0.1/dsh-model-quota/status', {
     headers: { 'x-dsh-model-quota': '1' },
@@ -228,7 +228,7 @@ async function run({ creds = new Map(), account, respond }) {
 {
   const { ctx, getRoute } = makeCtx(new Map(), undefined)
   globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({}) })
-  mod.apply(ctx, {})
+  mod.apply(ctx, { pricingUpdate: { enabled: false } })
   const response = await getRoute().resource(new Request('http://127.0.0.1/dsh-model-quota/status'))
   check('route rejects missing header', response.status === 403, response.status)
 }
@@ -237,7 +237,7 @@ async function run({ creds = new Map(), account, respond }) {
 {
   const { ctx, getRoute } = makeCtx(new Map(), undefined)
   globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({}) })
-  mod.apply(ctx, {})
+  mod.apply(ctx, { pricingUpdate: { enabled: false } })
   const response = await getRoute().resource(new Request('http://127.0.0.1/dsh-model-quota/status', {
     headers: { 'x-dsh-model-quota': '1' },
   }))
@@ -266,6 +266,48 @@ async function run({ creds = new Map(), account, respond }) {
   const body = await response.json()
   check('pricing keeps per-model currency', body.pricing.models['my-usd-model'].currency === 'USD', body.pricing.models)
   check('pricing default currency stays CNY', body.pricing.models['deepseek-flash'].currency === undefined, body.pricing.models)
+}
+
+// 12c. Pricing self-update: parse the official Markdown mirror, persist it, and
+// keep the last good table when the page layout changes.
+{
+  const dir = mkdtempSync(join(tmpdir(), 'mq-pricing-'))
+  const markdown = [
+    '| 模型 | 模型 | 模型 | deepseek-flash(1) | deepseek-v4-pro |',
+    '| --- | --- | --- | --- | --- |',
+    '| 价格(2) | 百万tokens输入 / （缓存命中） | 空闲时段 | 0.02元 | 0.15元 |',
+    '| 价格(2) | 百万tokens输入 / （缓存命中） | 高峰时段 | 0.04元 | 0.30元 |',
+    '| 价格(2) | 百万tokens输入 / （缓存未命中） | 空闲时段 | 1元 | 4.5元 |',
+    '| 价格(2) | 百万tokens输入 / （缓存未命中） | 高峰时段 | 2元 | 9.0元 |',
+    '| 价格(2) | 百万tokens输出 | 空闲时段 | 4元 | 13.5元 |',
+    '| 价格(2) | 百万tokens输出 | 高峰时段 | 8元 | 27.0元 |',
+  ].join('\n')
+  const { ctx, getRoute } = makeCtx(new Map(), undefined)
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('pricing')) return { ok: true, status: 200, text: async () => markdown }
+    return { ok: true, status: 200, json: async () => ({}) }
+  }
+  mod.apply(ctx, { dataDir: dir, pricingUpdate: { url: 'https://api-docs.deepseek.com/zh-cn/quick_start/pricing.md' } })
+  const response = await getRoute().resource(new Request('http://127.0.0.1/dsh-model-quota/status?refresh=1', {
+    headers: { 'x-dsh-model-quota': '1' },
+  }))
+  const body = await response.json()
+  check('pricing auto-update uses official page', body.pricingUpdate.source === 'official', body.pricingUpdate)
+  check('pricing auto-update keeps peak values', body.pricing.models['deepseek-v4-pro'].cacheMiss === 9, body.pricing.models)
+  check('pricing auto-update records fetch day', /^\d{4}-\d{2}-\d{2}$/.test(String(body.pricing.checkedAt)), body.pricing.checkedAt)
+  const cached = JSON.parse(readFileSync(join(dir, 'pricing.json'), 'utf8'))
+  check('pricing auto-update persists snapshot', cached.pricing.models['deepseek-flash'].cacheHit === 0.04, cached)
+
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('pricing')) return { ok: true, status: 200, text: async () => '<html>moved</html>' }
+    return { ok: true, status: 200, json: async () => ({}) }
+  }
+  const failed = await (await getRoute().resource(new Request('http://127.0.0.1/dsh-model-quota/status?refresh=1', {
+    headers: { 'x-dsh-model-quota': '1' },
+  }))).json()
+  check('pricing auto-update keeps the last table on failure', failed.pricing.models['deepseek-v4-pro'].cacheMiss === 9, failed.pricing.models)
+  check('pricing auto-update reports the failure', typeof failed.pricingUpdate.error === 'string'
+    && failed.pricingUpdate.error.length > 0, failed.pricingUpdate)
 }
 
 // 13. Spend ledger: accept once, drop duplicates, aggregate today
