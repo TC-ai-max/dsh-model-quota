@@ -12,7 +12,7 @@
 
 - **额度**：显示所有已连接模型的余额——DeepSeek 账户、DeepSeek API、ModelGo、Kimi（Moonshot）、硅基流动、OpenRouter、小米 MiMo、DeepInfra、MiniMax、智谱 GLM、OpenAI、Claude（Anthropic）、火山方舟（豆包）、阿里云百炼（千问）等；按币种分别汇总，低于阈值高亮提醒。**只显示已配置凭据的提供商**，没连接的自动隐藏；平台确实没有余额接口时（如 Gemini、xAI），该行会说明原因而不是消失。
 - **峰谷计价**：胶囊上直接显示 `峰` 或 `谷 · 5折`，展开面板给出当前时段、距下次切换的倒计时与规则说明，内置 2026 年落在工作日的法定节假日。
-- **每条回答的费用**：底部动作行上方多一行小字 `费用 ¥0.0182 · 命中 87.5%`，悬停看明细。
+- **每条回答的费用**：底部动作行上方多一行小字 `费用 ¥0.0182 · 命中 87.5%`，悬停看明细。一轮里用过多个模型时，Host 拿不到各模型的 token 拆分，费用按「最贵的有价模型」给上界并标 `≈`，不会把整轮成本贴到随便一个模型上；价格表里每个模型可以写自己的币种。
 - **凭据不出 Host**：API Key 只在 Host 进程内读取，浏览器只拿到余额数字与价格表。
 
 ## 安装
@@ -109,13 +109,14 @@ config:
   #     accessKeyEnv: MY_VOLC_AK
   #     secretKeyEnv: MY_VOLC_SK
   #   zhipu: { enabled: false }
-  # pricing:          # 可选：覆盖回答费用的单价（CNY / 百万 tokens，峰时价）
+  # pricing:          # 可选：覆盖回答费用的单价（默认 CNY / 百万 tokens，峰时价）
   #   currency: CNY
   #   offPeakDiscount: 0.5
   #   checkedAt: '2026-12-08'   # 价格表核对日期
   #   models:
   #     deepseek-flash:  { cacheHit: 0.04, cacheMiss: 2, output: 8 }
   #     deepseek-v4-pro: { cacheHit: 0.3,  cacheMiss: 9, output: 27 }
+  #     my-usd-model:    { cacheHit: 0.1,  cacheMiss: 4, output: 12, currency: USD }  # 单个模型可带自己的币种
   #     my-model:        { cacheHit: 0.1,  cacheMiss: 4, output: 12 }   # 未配置的模型会显示「未定价」
 ```
 
@@ -130,13 +131,15 @@ config:
 
 价格表不是永远准的：面板顶部会在超过 `pricingStaleDays` 天后标出「⚠ Nd」，并在规则区写明核对日期；没有配置单价的模型（例如第三方通道上的模型）在回答行显示「未定价」而不是悄悄算成 0。
 
+一轮对话里换过模型时，快照只记录「用过哪些模型」，不记录各模型分别吃了多少 token。这种情况按该轮所有有价模型里最贵的一个给整轮费用，前面加 `≈`，悬停写明「多模型轮次：按最贵的 X 估算上限」；币种以模型自己的 `currency` 为准，没有就跟随 `pricing.currency`。
+
 ## 消费记录与诊断
 
-- 每条回答完成时，浏览器把这条回答的费用（含计费时段、命中率、输入/输出 token）POST 到 `/dsh-model-quota/spend`，Host 校验后追加一行 JSON 到 `~/.dsh/dsh-model-quota/spend.jsonl`；同一条回答只会记一次（Host 按 id 去重，浏览器 sessionStorage 再挡一层）。
-- 面板「本地消费」区显示今日 / 本月合计、近 14 天柱状图、消耗最高的三个模型，以及按近 3 日均耗估算的「还能用几天」。
+- 每条回答完成时，浏览器把这条回答的费用（含计费时段、命中率、输入/输出 token、是否估算）POST 到 `/dsh-model-quota/spend`，Host 校验后按月追加一行 JSON 到 `~/.dsh/dsh-model-quota/spend-YYYY-MM.jsonl`；同一条回答只会记一次（Host 按 id 去重，浏览器 sessionStorage 再挡一层）。1.3 及更早版本留下的单个 `spend.jsonl` 仍会被只读汇总，不会被改写或删除。
+- 面板「本地消费」区按币种分别显示今日 / 本月合计、近 14 天柱状图、消耗最高的三个模型，以及按近 3 日均耗估算的「还能用几天」；USD 与 CNY 不混算。
 - 缓存命中率低于 `cacheWarnBelow` 时，该条回答的命中数字后出现 ⚠，悬停给出可能原因（前缀不稳定、上下文被裁剪、系统提示变动）和「若命中提到 90% 可省多少」。
 - 峰谷建议：距切换 15 分钟内会提示「峰时即将开始，长任务现在跑」或「谷时即将开始，5 折」，其余时间提示当前计费时段下长任务值得等到几点。
-- 记录只在本机，不上传；删掉 `spend.jsonl` 即清空历史。
+- 记录只在本机，不上传；删掉 `~/.dsh/dsh-model-quota` 目录即清空历史。
 
 ## 隐私与安全
 
@@ -147,7 +150,7 @@ config:
 ## 目录结构
 
 ```
-index.js            Host 端：同源余额路由 + 本地消费账本（spend.jsonl）+ 短时缓存，下发价格表与汇总
+index.js            Host 端：同源余额路由 + 本地消费账本（按月 spend-YYYY-MM.jsonl）+ 短时缓存，下发价格表与汇总
 client.js           浏览器端：sidebar.footer.action 胶囊与面板、conversation.chat.turnTail 费用行
 cordis.patch.yml    bundle patch：insert model-quota 条目
 locale/zh.json      插件详情页文案（中文）

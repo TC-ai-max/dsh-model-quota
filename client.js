@@ -59,6 +59,7 @@ const MESSAGES = {
     answerHitLine: '缓存命中 {percent}%（{hit} / 输入 {input} tokens，输出 {output} tokens）',
     answerHitUnknown: '无缓存命中数据',
     answerRouteLine: '计费时段：{period} · {model}',
+    answerEstimateLine: '多模型轮次：按最贵的 {model} 估算上限',
     answerUnpriced: '未定价',
     cacheLow: '命中偏低',
     cacheLowHint: '缓存命中 {percent}% 低于 {threshold}%：前缀不稳定、上下文被裁剪、系统提示变动都会拉低命中',
@@ -122,6 +123,7 @@ const MESSAGES = {
     answerHitLine: 'Cache hit {percent}% ({hit} / {input} input tokens, {output} output tokens)',
     answerHitUnknown: 'No cache-hit data',
     answerRouteLine: 'Billing window: {period} · {model}',
+    answerEstimateLine: 'Multi-model turn: upper bound at the priciest model {model}',
     answerUnpriced: 'Unpriced',
     cacheLow: 'Low hit',
     cacheLowHint: 'Cache hit {percent}% is below {threshold}%: an unstable prefix, trimmed context or changed system prompt all lower it',
@@ -277,7 +279,10 @@ function normalizePricing(raw) {
     const cacheMiss = Number(entry.cacheMiss)
     const output = Number(entry.output)
     if (![cacheHit, cacheMiss, output].every((price) => Number.isFinite(price) && price >= 0)) continue
-    models[id] = { cacheHit, cacheMiss, output }
+    const currency = entry.currency === 'USD' || entry.currency === 'CNY' ? entry.currency : undefined
+    models[id] = currency === undefined
+      ? { cacheHit, cacheMiss, output }
+      : { cacheHit, cacheMiss, output, currency }
   }
   const discount = Number(raw.offPeakDiscount)
   const checkedAt = /^\d{4}-\d{2}-\d{2}$/.test(String(raw.checkedAt ?? ''))
@@ -333,7 +338,24 @@ function costOf(usage, model, atMs, pricing) {
   if (![hit, miss, output].every((value) => Number.isFinite(value) && value >= 0)) return null
   const factor = isPeakAt(atMs) ? 1 : pricing.offPeakDiscount
   const amount = ((hit * price.cacheHit) + (miss * price.cacheMiss) + (output * price.output)) * factor / 1_000_000
-  return { amount, currency: pricing.currency }
+  return { amount, currency: price.currency ?? pricing.currency }
+}
+
+/**
+ * An upper bound for one answer that used more than one model: bill the whole
+ * turn's tokens at the most expensive priced model it touched. The Host does
+ * not publish a per-route token split, so the caller labels this one ≈.
+ */
+function estimateOf(usage, modelList, atMs, pricing) {
+  let best = null
+  for (const model of Array.isArray(modelList) ? modelList : []) {
+    const cost = costOf(usage, model, atMs, pricing)
+    if (cost === null) continue
+    if (best === null || cost.amount > best.amount) {
+      best = { amount: cost.amount, currency: cost.currency, model }
+    }
+  }
+  return best
 }
 
 /**
@@ -524,10 +546,18 @@ function TurnCostRow(props) {
   for (let index = modelList.length - 1; index >= 0; index -= 1) {
     if (priceFor(pricing, modelList[index]) !== null) { model = modelList[index]; break }
   }
-  if (model === null && modelList.length > 0) model = modelList[modelList.length - 1]
-  const cost = hasUsage ? costOf(usage, model, atMs || Date.now(), pricing) : null
+  const at = atMs || Date.now()
+  // More than one routed model means the Host never says which tokens went
+  // where, so price the turn at its most expensive model and mark it as ≈.
+  const estimated = hasUsage && modelList.length > 1
+  const exact = hasUsage && model !== null ? costOf(usage, model, at, pricing) : null
+  const estimate = estimated ? estimateOf(usage, modelList, at, pricing) : null
+  const cost = estimated ? (estimate ?? exact) : exact
+  const shownModel = estimated && estimate !== null ? estimate.model : model
   const percent = hasUsage ? hitShare(usage) : null
-  const costText = cost === null ? (hasUsage ? t('answerUnpriced') : t('dash')) : formatCost(cost.amount, cost.currency)
+  const costText = cost === null
+    ? (hasUsage ? t('answerUnpriced') : t('dash'))
+    : (estimated ? '≈ ' : '') + formatCost(cost.amount, cost.currency)
   const hitText = percent === null ? t('dash') : percent.toFixed(1).replace(/\.0$/, '') + '%'
   const inputTokens = usage.uncachedInputTokens + usage.cacheReadTokens + usage.cacheWriteTokens
   const warnBelow = clampUnit(cacheWarnBelow, 0.6) * 100
@@ -552,7 +582,9 @@ function TurnCostRow(props) {
       body: JSON.stringify({
         id,
         at,
-        model: model ?? 'unknown',
+        model: shownModel ?? model ?? 'unknown',
+        models: modelList,
+        estimated: estimated === true,
         currency: cost.currency,
         amount: cost.amount,
         peak: isPeakAt(at),
@@ -561,12 +593,15 @@ function TurnCostRow(props) {
         output: usage.outputTokens,
       }),
     }).catch(() => {})
-  }, [cost === null ? '' : cost.amount, turn, atMs, hasUsage, model])
+  }, [cost === null ? '' : cost.amount, turn, atMs, hasUsage, shownModel, estimated])
   const titleLines = []
   if (cost === null) {
     if (hasUsage) titleLines.push(t('answerUnpriced'))
   } else {
-    titleLines.push(t('answerCostLine', { cost: formatCost(cost.amount, cost.currency) }))
+    titleLines.push(t('answerCostLine', { cost: (estimated ? '≈ ' : '') + formatCost(cost.amount, cost.currency) }))
+    if (estimated && estimate !== null) {
+      titleLines.push(t('answerEstimateLine', { model: estimate.model }))
+    }
   }
   if (percent === null) titleLines.push(t('answerHitUnknown'))
   else titleLines.push(t('answerHitLine', {
@@ -582,9 +617,9 @@ function TurnCostRow(props) {
   if (saving !== null && cost !== null) titleLines.push(t('cacheSaving', {
     amount: formatCost(saving, cost.currency),
   }))
-  if (model !== null) titleLines.push(t('answerRouteLine', {
-    period: isPeakAt(atMs || Date.now()) ? t('peak') : t('offPeak'),
-    model,
+  if (shownModel !== null) titleLines.push(t('answerRouteLine', {
+    period: isPeakAt(at) ? t('peak') : t('offPeak'),
+    model: shownModel,
   }))
   if (failure !== null) titleLines.push('mq: ' + failure)
   else if (useChat === null) titleLines.push('mq: slot has no useChat')
@@ -858,15 +893,35 @@ function QuotaAction(props) {
   // the panel can say how stale the table is and how long the balance lasts.
   const priceTable = normalizePricing(data?.pricing)
   const spend = data?.spend !== null && typeof data?.spend === 'object' ? data.spend : null
-  const spendCurrency = priceTable.currency
-  const spendBucket = spend?.currencies !== null && typeof spend?.currencies === 'object'
-    ? spend.currencies[spendCurrency] ?? null
-    : null
-  const burn = Number(spend?.burn?.[spendCurrency]) || 0
-  const daysLeft = primaryWallet !== null && burn > 0
-    && (primaryWallet.currency ?? spendCurrency) === spendCurrency
-    ? Math.floor(Number(primaryWallet.total) / burn)
-    : null
+  const spendCurrencies = spend?.currencies !== null && typeof spend?.currencies === 'object'
+    ? spend.currencies
+    : {}
+  const spendKeys = Object.keys(spendCurrencies)
+  const spendCurrency = spendKeys.includes(priceTable.currency) ? priceTable.currency : (spendKeys[0] ?? priceTable.currency)
+  const spendBucket = spendCurrencies[spendCurrency] ?? null
+  const burnOf = (currency) => Number(spend?.burn?.[currency]) || 0
+  const daysLeftOf = (wallet) => {
+    if (wallet === null || wallet === undefined) return null
+    const burn = burnOf(wallet.currency)
+    return burn > 0 ? Math.floor(Number(wallet.total) / burn) : null
+  }
+  // Every currency keeps its own balance and burn, so two currencies never get
+  // summed into one meaningless number.
+  const moneyList = (pick) => spendKeys
+    .map((currency) => pick(currency))
+    .filter((text) => text.length > 0)
+    .join(' + ')
+  const daysLeftLines = connected
+    .filter((provider) => Array.isArray(provider.wallets) && provider.wallets.length > 0)
+    .map((provider) => {
+      const wallet = provider.wallets[0]
+      const burn = burnOf(wallet.currency)
+      const days = daysLeftOf(wallet)
+      return days === null
+        ? (burn > 0 ? t('daysLeftFlat') : '')
+        : t('daysLeft', { days, amount: formatMoney(burn, wallet.currency) })
+    })
+    .filter((line) => line.length > 0)
   const checkedAt = /^\d{4}-\d{2}-\d{2}$/.test(String(data?.pricing?.checkedAt ?? ''))
     ? String(data.pricing.checkedAt)
     : FALLBACK_PRICING.checkedAt
@@ -877,9 +932,7 @@ function QuotaAction(props) {
   const series = Array.isArray(spend?.daily) ? spend.daily : []
   const bars = series.slice(-14)
   const barMax = series.reduce((max, row) => Math.max(max, Number(row?.[spendCurrency]) || 0), 0)
-  const topModels = Array.isArray(spend?.models)
-    ? spend.models.filter((model) => model.currency === spendCurrency).slice(0, 3)
-    : []
+  const topModels = Array.isArray(spend?.models) ? spend.models.slice(0, 3) : []
 
   const pricing = pricingAt(now)
   const phaseLabel = pricing.peak ? t('peak') : t('offPeak')
@@ -991,11 +1044,17 @@ function QuotaAction(props) {
     React.createElement('div', { className: 'mq-spend' },
       React.createElement('div', { className: 'mq-spend-head' },
         React.createElement('span', { className: 'mq-spend-title' }, t('spendTitle')),
-        spendBucket !== null
+        spendKeys.length > 0
           ? React.createElement('span', { className: 'mq-spend-now' },
-            t('spendToday', { amount: formatMoney(spendBucket.today, spendCurrency) })
+            t('spendToday', {
+              amount: moneyList((currency) => Number(spendCurrencies[currency]?.today) > 0
+                ? formatMoney(spendCurrencies[currency].today, currency) : '') || formatMoney(0, spendCurrency),
+            })
             + ' · '
-            + t('spendMonth', { amount: formatMoney(spendBucket.month, spendCurrency) }))
+            + t('spendMonth', {
+              amount: moneyList((currency) => Number(spendCurrencies[currency]?.month) > 0
+                ? formatMoney(spendCurrencies[currency].month, currency) : '') || formatMoney(0, spendCurrency),
+            }))
           : null,
       ),
       spend === null || Number(spend.turns) === 0
@@ -1005,7 +1064,9 @@ function QuotaAction(props) {
             bars.map((row, index) => React.createElement('div', {
               key: row.date ?? index,
               className: 'mq-bar',
-              title: String(row.date ?? '') + ' · ' + formatMoney(Number(row[spendCurrency]) || 0, spendCurrency),
+              title: String(row.date ?? '') + ' · ' + spendKeys
+                .map((currency) => formatMoney(Number(row[currency]) || 0, currency))
+                .join(' + '),
               style: {
                 height: Math.max(2, Math.round(((Number(row[spendCurrency]) || 0) / (barMax || 1)) * 26)) + 'px',
               },
@@ -1019,9 +1080,7 @@ function QuotaAction(props) {
               }, model.model + ' · ' + formatMoney(model.amount, model.currency)))),
           React.createElement('div', { className: 'mq-spend-meta' },
             t('spendTurns', { turns: spend.turns })
-            + (daysLeft === null
-              ? (burn > 0 ? ' · ' + t('daysLeftFlat') : '')
-              : ' · ' + t('daysLeft', { days: daysLeft, amount: formatMoney(burn, spendCurrency) }))),
+            + daysLeftLines.map((line) => ' · ' + line).join('')),
         ),
     ),
     providers.length === 0

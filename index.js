@@ -35,7 +35,7 @@ const SPEND_MAX_LINES = 20_000
 const SPEND_MAX_IDS = 4_000
 const SPEND_MAX_BODY = 8_192
 const REQUEST_TIMEOUT_MS = 9_000
-const USER_AGENT = 'dsh-model-quota/1.3'
+const USER_AGENT = 'dsh-model-quota/1.3.1'
 
 /**
  * DeepSeek list prices in CNY per million tokens at peak hours, from the
@@ -94,7 +94,12 @@ function sanitizePricing(raw) {
     const cacheMiss = Number(entry.cacheMiss)
     const output = Number(entry.output)
     if (![cacheHit, cacheMiss, output].every((price) => Number.isFinite(price) && price >= 0)) continue
-    models[id] = { cacheHit, cacheMiss, output }
+    // A vendor may bill one model in USD while the table's default is CNY; the
+    // entry owns its currency so a mislabelled model cannot poison a total.
+    const currency = entry.currency === 'USD' ? 'USD' : entry.currency === 'CNY' ? 'CNY' : undefined
+    models[id] = currency === undefined
+      ? { cacheHit, cacheMiss, output }
+      : { cacheHit, cacheMiss, output, currency }
   }
   const discount = Number(raw.offPeakDiscount)
   const checkedAt = /^\d{4}-\d{2}-\d{2}$/.test(String(raw.checkedAt ?? '').trim())
@@ -742,22 +747,15 @@ const beijingDayStart = (ms) => {
 
 const round8 = (value) => Math.round(value * 1e8) / 1e8
 
-function createSpendStore(config) {
+function createSpendStore(config, onRecord) {
   const dir = typeof config.dataDir === 'string' && config.dataDir.trim().length > 0
     ? config.dataDir.trim()
     : DEFAULT_DATA_DIR
-  const file = join(dir, 'spend.jsonl')
-  let records = null
-  let ids = null
+  const cache = new Map()
+  const ids = new Set()
+  let legacy = null
 
-  const load = async () => {
-    if (records !== null) return records
-    let text = ''
-    try {
-      text = await readFile(file, 'utf8')
-    } catch (error) {
-      text = ''
-    }
+  const parseLines = (text) => {
     const parsed = []
     for (const line of text.split('\n')) {
       const trimmed = line.trim()
@@ -769,12 +767,43 @@ function createSpendStore(config) {
         continue
       }
     }
-    records = parsed.length > SPEND_MAX_LINES ? parsed.slice(parsed.length - SPEND_MAX_LINES) : parsed
-    ids = new Set()
+    return parsed.length > SPEND_MAX_LINES ? parsed.slice(parsed.length - SPEND_MAX_LINES) : parsed
+  }
+
+  /*
+   * One file per Beijing month, so a year of records never becomes one
+   * unbounded tail read. v1.3's single spend.jsonl is still read as a legacy
+   * source and is never rewritten or deleted.
+   */
+  const loadMonth = async (month) => {
+    if (cache.has(month)) return cache.get(month)
+    let text = ''
+    try {
+      text = await readFile(join(dir, 'spend-' + month + '.jsonl'), 'utf8')
+    } catch (error) {
+      text = ''
+    }
+    const records = parseLines(text)
+    cache.set(month, records)
     for (const item of records) {
       if (typeof item.id === 'string') ids.add(item.id)
     }
     return records
+  }
+
+  const loadLegacy = async () => {
+    if (legacy !== null) return legacy
+    let text = ''
+    try {
+      text = await readFile(join(dir, 'spend.jsonl'), 'utf8')
+    } catch (error) {
+      text = ''
+    }
+    legacy = parseLines(text)
+    for (const item of legacy) {
+      if (typeof item.id === 'string') ids.add(item.id)
+    }
+    return legacy
   }
 
   /*
@@ -798,6 +827,11 @@ function createSpendStore(config) {
       id,
       at: Math.round(at),
       model: typeof body.model === 'string' ? body.model.slice(0, 120) : 'unknown',
+      models: Array.isArray(body.models)
+        ? body.models.filter((entry) => typeof entry === 'string' && entry.length > 0).slice(0, 8)
+          .map((entry) => entry.slice(0, 120))
+        : (typeof body.model === 'string' ? [body.model.slice(0, 120)] : []),
+      estimated: body.estimated === true,
       currency: body.currency === 'USD' ? 'USD' : 'CNY',
       amount: round8(amount),
       peak: body.peak === true,
@@ -810,8 +844,11 @@ function createSpendStore(config) {
   const record = async (body) => {
     const item = sanitize(body)
     if (item === null) return { recorded: false, reason: 'invalid' }
-    await load()
+    const month = beijingDateKey(item.at).slice(0, 7)
+    const bucket = await loadMonth(month)
+    await loadLegacy()
     if (ids.has(item.id)) return { recorded: false, reason: 'duplicate' }
+    const file = join(dir, 'spend-' + month + '.jsonl')
     try {
       await mkdir(dir, { recursive: true })
       await appendFile(file, JSON.stringify(item) + '\n', 'utf8')
@@ -819,25 +856,34 @@ function createSpendStore(config) {
       return { recorded: false, reason: 'write-failed', message: messageOf(error) }
     }
     ids.add(item.id)
-    records.push(item)
+    bucket.push(item)
     while (ids.size > SPEND_MAX_IDS) {
       ids.delete(ids.values().next().value)
     }
-    if (records.length > SPEND_MAX_LINES) records.splice(0, records.length - SPEND_MAX_LINES)
-    return { recorded: true, id: item.id }
+    if (bucket.length > SPEND_MAX_LINES) bucket.splice(0, bucket.length - SPEND_MAX_LINES)
+    if (typeof onRecord === 'function') onRecord(item)
+    return { recorded: true, id: item.id, file: 'spend-' + month + '.jsonl' }
   }
 
   const summary = async (nowMs, days) => {
-    const list = await load()
     const today = beijingDateKey(nowMs)
     const month = today.slice(0, 7)
     const dayStart = beijingDayStart(nowMs)
+    const months = new Set([month])
+    for (let offset = 0; offset < days; offset += 1) {
+      months.add(beijingDateKey(dayStart - offset * DAY_MS).slice(0, 7))
+    }
+    const list = []
+    for (const key of months) list.push(...await loadMonth(key))
+    list.push(...await loadLegacy())
     const currencies = {}
     const daily = new Map()
     const models = new Map()
+    let estimatedTurns = 0
     for (const item of list) {
       const at = Number(item.at) || 0
       const amount = Number(item.amount) || 0
+      if (item.estimated === true) estimatedTurns += 1
       const currency = item.currency === 'USD' ? 'USD' : 'CNY'
       const date = beijingDateKey(at)
       const bucket = currencies[currency] ?? { today: 0, month: 0, days7: 0, days30: 0, all: 0, turns: 0 }
@@ -884,6 +930,7 @@ function createSpendStore(config) {
       generatedAt: new Date(nowMs).toISOString(),
       days,
       turns: list.length,
+      estimatedTurns,
       currencies,
       burn,
       daily: series,
@@ -891,7 +938,7 @@ function createSpendStore(config) {
     }
   }
 
-  return { record, summary, file }
+  return { record, summary }
 }
 
 function apply(ctx, config = {}) {
@@ -902,11 +949,17 @@ function apply(ctx, config = {}) {
   const pricingStaleDays = clamp(config.pricingStaleDays, 1, 365, DEFAULT_PRICING_STALE_DAYS)
   const spendDays = Math.round(clamp(config.spendDays, 7, 90, DEFAULT_SPEND_DAYS))
   const pricing = sanitizePricing(config.pricing ?? DEFAULT_PRICING)
-  const spend = createSpendStore(config)
 
   let cached = null
   let cachedAt = 0
   let inflight = null
+
+  // A fresh ledger record must not wait out the status cache, or the panel
+  // keeps showing yesterday's total for up to cacheMs after a new answer.
+  const spend = createSpendStore(config, () => {
+    cached = null
+    cachedAt = 0
+  })
 
   const collect = async () => {
     const tasks = [

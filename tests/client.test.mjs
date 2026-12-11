@@ -69,6 +69,7 @@ const MESSAGES = {
   costLabel: '费用', hitLabel: '命中', answerUnpriced: '未定价',
   answerCostLine: '本回答费用 {cost}', answerHitLine: '缓存命中 {percent}%',
   answerHitUnknown: '无缓存命中数据', answerRouteLine: '计费时段：{period} · {model}',
+  answerEstimateLine: '多模型：按最贵的 {model} 估算上限',
   cacheLow: '命中偏低', cacheLowHint: '命中 {percent}% 低于 {threshold}%', cacheSaving: '可省 {amount}',
 }
 const t = (key, params) => {
@@ -136,9 +137,12 @@ check('six provider rows', classes.filter((name) => name.split(' ').includes('mq
     pricingStaleDays: 30,
     spend: {
       turns: 2,
-      currencies: { CNY: { today: 0.5, month: 1.5, days7: 1.5, days30: 1.5, all: 1.5, turns: 2 } },
-      burn: { CNY: 0.25 },
-      daily: [{ date: '2026-12-10', CNY: 0.5 }, { date: '2026-12-11', CNY: 1 }],
+      currencies: {
+        CNY: { today: 0.5, month: 1.5, days7: 1.5, days30: 1.5, all: 1.5, turns: 2 },
+        USD: { today: 0.02, month: 0.05, days7: 0.05, days30: 0.05, all: 0.05, turns: 1 },
+      },
+      burn: { CNY: 0.25, USD: 0.01 },
+      daily: [{ date: '2026-12-10', CNY: 0.5 }, { date: '2026-12-11', CNY: 1, USD: 0.02 }],
       models: [{ model: 'deepseek-v4-pro', currency: 'CNY', amount: 1.5, turns: 2 }],
     },
   }
@@ -163,6 +167,8 @@ check('six provider rows', classes.filter((name) => name.split(' ').includes('mq
   check('month total', flat2.includes('本月 ¥1.5'), flat2)
   check('days left estimate', flat2.includes('预计还能用 24 天'), flat2)
   check('top model row', flat2.includes('deepseek-v4-pro · ¥1.5'), flat2)
+  check('second currency today', flat2.includes('今日 ¥0.5 + $0.02'), flat2)
+  check('second currency month', flat2.includes('本月 ¥1.5 + $0.05'), flat2)
   check('stale price badge', classes2.some((name) => name.includes('mq-tag-warn')), classes2)
   check('price checked date', flat2.includes('2026-01-01'), flat2)
   check('spend bars rendered', classes2.filter((name) => name === 'mq-bar').length === 2,
@@ -196,6 +202,29 @@ check('six provider rows', classes.filter((name) => name.split(' ').includes('mq
   check('answer row warns on low cache hit', classes3.includes('mq-answer-warn'), classes3)
   check('answer row title explains the warning', typeof tree3.props.title === 'string'
     && tree3.props.title.includes('命中'), tree3.props.title)
+}
+
+// Fourth render: a turn that routed through two models is marked as an estimate.
+{
+  const row = components['conversation.chat.turnTail:model-quota-answer-cost']
+  stateIndex = 0
+  statePlan = []
+  const tree4 = row({
+    t,
+    turn: { turn: 4 },
+    useChat: () => '1~1700000000000~turn~900~100~0~200~1200~deepseek-flash;deepseek-v4-pro',
+  })
+  const texts4 = []
+  const walk4 = (node) => {
+    if (node === null || node === undefined || node === false) return
+    if (typeof node === 'string' || typeof node === 'number') { texts4.push(String(node)); return }
+    if (Array.isArray(node)) { node.forEach(walk4); return }
+    if (typeof node === 'object' && node.props !== undefined) walk4(node.children)
+  }
+  walk4(tree4)
+  const flat4 = texts4.join(' | ')
+  check('multi-model turn shows a bound', flat4.includes('≈'), flat4)
+  check('multi-model title names the estimate', String(tree4.props.title).includes('估算上限'), tree4.props.title)
 }
 
 console.log(failures.length === 0 ? '\nALL PASS' : `\n${failures.length} FAILED`)

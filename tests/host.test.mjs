@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -247,6 +247,27 @@ async function run({ creds = new Map(), account, respond }) {
   check('status carries stale window', body.pricingStaleDays === 30, body.pricingStaleDays)
 }
 
+// 12b. A price entry may carry its own currency, so a USD model never bills as CNY
+{
+  const { ctx, getRoute } = makeCtx(new Map(), undefined)
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({}) })
+  mod.apply(ctx, {
+    pricing: {
+      currency: 'CNY',
+      models: {
+        'deepseek-flash': { cacheHit: 0.04, cacheMiss: 2, output: 8 },
+        'my-usd-model': { cacheHit: 0.1, cacheMiss: 4, output: 12, currency: 'USD' },
+      },
+    },
+  })
+  const response = await getRoute().resource(new Request('http://127.0.0.1/dsh-model-quota/status', {
+    headers: { 'x-dsh-model-quota': '1' },
+  }))
+  const body = await response.json()
+  check('pricing keeps per-model currency', body.pricing.models['my-usd-model'].currency === 'USD', body.pricing.models)
+  check('pricing default currency stays CNY', body.pricing.models['deepseek-flash'].currency === undefined, body.pricing.models)
+}
+
 // 13. Spend ledger: accept once, drop duplicates, aggregate today
 {
   const dir = mkdtempSync(join(tmpdir(), 'mq-spend-'))
@@ -301,6 +322,29 @@ async function run({ creds = new Map(), account, respond }) {
   check('spend counts one turn', body.spend.turns === 1, body.spend.turns)
   check('spend daily series length', Array.isArray(body.spend.daily) && body.spend.daily.length === 30, body.spend.daily?.length)
   check('spend ranked models', body.spend.models[0].model === 'deepseek-v4-pro', body.spend.models)
+  // A second currency must stay separate, and an upper-bound turn carries its
+  // models plus the estimate flag through to the ledger.
+  const usd = (await post({
+    id: 's:1:2',
+    at: now,
+    model: 'gpt-4o',
+    models: ['gpt-4o', 'deepseek-v4-pro'],
+    estimated: true,
+    currency: 'USD',
+    amount: 0.25,
+    hit: 40,
+    input: 900,
+    output: 120,
+  })).body
+  check('spend record carries its month file', typeof usd.file === 'string' && usd.file.endsWith('.jsonl'), usd)
+  const body2 = await (await getRoute().resource(new Request('http://127.0.0.1/dsh-model-quota/status', {
+    headers: { 'x-dsh-model-quota': '1' },
+  }))).json()
+  check('spend keeps currencies apart', body2.spend.currencies.USD?.today === 0.25, body2.spend.currencies)
+  check('spend CNY total unchanged', body2.spend.currencies.CNY.today === 0.5, body2.spend)
+  check('spend counts estimated turns', body2.spend.estimatedTurns === 1, body2.spend.estimatedTurns)
+  check('spend writes one file per month', readdirSync(dir).some((name) => /^spend-\d{4}-\d{2}\.jsonl$/.test(name)), readdirSync(dir))
+  check('spend leaves v1.3 file alone', !readdirSync(dir).includes('spend.jsonl'), readdirSync(dir))
   const guard = await post(record, { noHeader: true })
   check('spend route requires header', guard.status === 403, guard.status)
   const wrongMethod = await post(record, { method: 'GET' })
