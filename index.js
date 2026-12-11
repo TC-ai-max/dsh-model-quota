@@ -1031,6 +1031,8 @@ function apply(ctx, config = {}) {
         })
         req.on('end', () => resolve(false))
         req.on('error', () => resolve(false))
+        // An aborted upload may emit neither end nor error; never leak the wait.
+        req.on('close', () => resolve(false))
       })
       if (overflow) {
         if (!res.headersSent) send(413, { error: 'payload-too-large' })
