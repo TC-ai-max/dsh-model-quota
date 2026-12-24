@@ -82,19 +82,30 @@ config:
 每个已完成的回合，在底部动作行上方多出一行小字：`费用 ¥0.0182 · 命中 87.5%`，悬停可看明细。
 
 - 费用按该回答自身的 token 用量计算：缓存命中数 × 命中价 + （未缓存输入 + 缓存写入）× 未命中价 + 输出数 × 输出价，除以 1,000,000。
-- 计费时段取回答完成的时间：峰时按上表标准价，谷时（含周末与法定节假日）自动乘 `offPeakDiscount`（默认 0.5，即半价）。
+- Host 直接读 `sessionPersistence` 里该会话的事件日志：每个 `assistant/message` 用自己的 `time` 取峰谷价（峰时按上表标准价，谷时自动乘 `offPeakDiscount`，默认 0.5）、用自己的 `message.source.model` 取单价，再逐条合计。跨峰谷、跨模型因此都是准确值，不再用完成时间整轮取价或按最贵模型给上界。
+- 子代理按 `subagent/catalog` 与时间窗归属回父回合：子会话 `header.origin === 'subagent'` 的回合，若其开始时间落在父会话某回合 [start, end] 内就计入该回合；否则用父会话 `subagent/catalog` 记录的 anchor 回合。归属是递归的（孙代理也一起上卷），命中率与费用都包含子代理 token。
+- fork 会话只计 `seq >= inheritedEventCount` 的事件，继承自源会话的前缀不重复计费；该数值取自 `SessionHandle.inheritedEventCount`。
 - 命中率为 `缓存命中 token ÷（缓存命中 + 未缓存输入 + 缓存写入）`，保留一位小数；没有缓存统计的回答显示 `—`。
 - 价格表来自 Host 路由，按模型名匹配；`deepseek-v4-flash*` 等旧名归到 `deepseek-flash`，未知模型只显示 `—` 并在悬停提示“未配置价格”。
 - 单价可在上面的 `pricing` 中覆盖，改完刷新页面即生效；Host 与浏览器都会用内置默认值补齐缺失项。
+- 浏览器拿到的会话费用来自 `GET /dsh-model-quota/session?session=<id>`（同源、要求 `x-dsh-model-quota: 1`）；同一会话的多个回合共用一次请求。Host 端缓存按 `snapshot.revision` 失效，值变化时用 `read(nextSeq)` 只读新增事件。
+- 只有 Host 没有 `sessionPersistence` 服务时才退回旧路：浏览器快照按完成时间整轮计价，多模型按最贵模型上界（`≈`）。这时 Host 的「本地消费」也退回旧的浏览器账本。
+
+## 本地消费汇总
+
+- 有 `sessionPersistence` 时，Host 汇总全部会话的所有 `assistant/message`（含子代理）得到今日 / 本月 / 近 7 天 / 近 30 天 / 全部；按消息的北京时间日期归到日柱状图；主会话的回合数显示为 `N 次回答 · 含 M 轮子代理`。
+- 旧账本 `/dsh-model-quota/spend`（按月 `spend-YYYY-MM.jsonl`）继续保留，作为没有日志服务时的回退；浏览器在拿到 Host 会话费用后不再 POST，避免写错账。
 
 ## 隐私
 
 - API Key 只在 Host 进程内读取，浏览器只收到余额数字和币种。
 - 读取余额的 Host 路由为同源 `/dsh-model-quota/status`，要求自定义请求头 `x-dsh-model-quota: 1`，不返回任何凭据。
+- 单会话费用路由 `/dsh-model-quota/session?session=<id>` 同样要求 `x-dsh-model-quota: 1`、只读、`Cache-Control: no-store`，只返回该会话各回合的 token 计数、模型与金额。
 - 价格自更新只对官方文档页发一个匿名 GET，不带任何凭据；`pricingUpdate.url` 允许换成自建镜像。
 - 路由响应包含 `Cache-Control: no-store`。
 
 ## 原理
 
 - `index.js` 是 Host 端：注册同源只读 JSON 路由，聚合账户余额、DeepSeek API Key 余额和 ModelGo 余额，并做短时缓存。
+- `session-costs.js` 是 Host 端：从持久化日志增量重建每个会话每个回合的 token 桶（模型 × 峰谷 × 日期），按事件时间计价，并把子代理回合递归归属回父回合。
 - `client.js` 是浏览器端：通过 `sidebar.footer.action` 插槽渲染底部胶囊与向上展开的面板，定时拉取路由；同时通过 `conversation.chat.turnTail` 插槽在每条已完成回答下方渲染费用与命中率，价格表随同一路由下发。

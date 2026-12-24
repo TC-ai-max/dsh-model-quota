@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-model-quota",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "private": true,
   "description": "Shows connected-model balances (DeepSeek, ModelGo, Kimi, SiliconFlow, OpenRouter, MiMo, DeepInfra, MiniMax, Zhipu, OpenAI, Claude, Volcengine Ark, Aliyun) and the DeepSeek peak/off-peak pricing window at the bottom-left of the DSH sidebar, plus each answer cost with its cache-hit rate; the price table refreshes itself from the official docs page.",
   "license": "MIT",
@@ -37,6 +37,7 @@
   },
   "files": [
     "index.js",
+    "session-costs.js",
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",

@@ -393,5 +393,71 @@ async function run({ creds = new Map(), account, respond }) {
   check('spend route rejects GET', wrongMethod.status === 405, wrongMethod.status)
 }
 
+// 14. Session-log accounting: summary and per-answer route use the Host log.
+{
+  const costs = await import(new URL('../session-costs.js', import.meta.url).href)
+  const { ctx, getRoute } = makeCtx(new Map(), undefined)
+  const base = Math.floor(Date.now() / 1000) * 1000 - 120000
+  const mk = (id, header, events) => ({ header: { id, createdAt: base, isSeeded: false, ...header }, events, revision: 'r' + id })
+  const list = [
+    mk('sess-main', {}, [
+      { seq: 0, type: 'turn/start', time: base, data: { turn: 1 } },
+      { seq: 1, type: 'assistant/message', time: base + 1000, data: {
+        turn: 1, step: 1, message: { role: 'assistant', source: { kind: 'model', model: 'deepseek-flash' } },
+        usage: { inputTokens: 1000000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 }, stream: [],
+      } },
+      { seq: 2, type: 'turn/end', time: base + 2000, data: { turn: 1, reason: 'stop' } },
+    ]),
+    mk('sess-child', { parentSession: 'sess-main', origin: 'subagent', delegationDepth: 1 }, [
+      { seq: 0, type: 'turn/start', time: base + 500, data: { turn: 1 } },
+      { seq: 1, type: 'assistant/message', time: base + 800, data: {
+        turn: 1, step: 1, message: { role: 'assistant', source: { kind: 'model', model: 'deepseek-flash' } },
+        usage: { inputTokens: 1000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 }, stream: [],
+      } },
+      { seq: 2, type: 'turn/end', time: base + 900, data: { turn: 1, reason: 'stop' } },
+    ]),
+  ]
+  const persistence = {
+    async list() { return list.map((s) => ({ header: s.header, revision: s.revision })) },
+    async open(id) {
+      const snap = list.find((s) => s.header.id === id)
+      return {
+        id, header: snap.header, inheritedEventCount: 0, access: 'read',
+        async read(offset = 0) { return { eventState: 'shared', events: snap.events.filter((e) => e.seq >= offset) } },
+        async close() {},
+      }
+    },
+  }
+  const originalGet = ctx.get.bind(ctx)
+  ctx.get = (name) => (name === 'sessionPersistence' ? persistence : originalGet(name))
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({}) })
+  mod.apply(ctx, { pricingUpdate: { enabled: false } })
+  const factor = costs.isPeakAt(base + 1000) ? 1 : 0.5
+  const mainCost = 2 * factor
+  const childCost = 0.002 * factor
+  const status = await (await getRoute().resource(new Request('http://127.0.0.1/dsh-model-quota/status', {
+    headers: { 'x-dsh-model-quota': '1' },
+  }))).json()
+  check('status prefers session-log summary', status.spend.source === 'sessions', status.spend.source)
+  check('session summary counts only the main turn', status.spend.turns === 1 && status.spend.subagentTurns === 1, status.spend)
+  check('session summary includes subagent cost', Math.abs(status.spend.currencies.CNY.all - (mainCost + childCost)) < 1e-9, status.spend.currencies)
+  const sessionRoute = getRoute('/dsh-model-quota/session')
+  check('session route registered', sessionRoute !== undefined)
+  const forbidden = await sessionRoute.resource(new Request('http://127.0.0.1/dsh-model-quota/session?session=sess-main'))
+  check('session route requires header', forbidden.status === 403, forbidden.status)
+  const turnBody = await (await sessionRoute.resource(new Request('http://127.0.0.1/dsh-model-quota/session?session=sess-main', {
+    headers: { 'x-dsh-model-quota': '1' },
+  }))).json()
+  const turn = turnBody.turns['1']
+  check('session route returns the main turn', turn !== undefined && turn.subTurns === 1, turnBody)
+  check('session turn cost includes the subagent', Math.abs(turn.cost - (mainCost + childCost)) < 1e-9, turn)
+  check('session turn usage includes child tokens', turn.usage.uncachedInputTokens === 1001000, turn.usage)
+  check('session turn reports sub usage', turn.subUsage.uncachedInputTokens === 1000 && turn.subModels.length === 0, turn.subUsage)
+  const missing = await (await sessionRoute.resource(new Request('http://127.0.0.1/dsh-model-quota/session', {
+    headers: { 'x-dsh-model-quota': '1' },
+  }))).json()
+  check('session route needs a session id', missing.error === 'missing-session', missing)
+}
+
 console.log(failures.length === 0 ? '\nALL PASS' : `\n${failures.length} FAILED`)
 process.exit(failures.length === 0 ? 0 : 1)

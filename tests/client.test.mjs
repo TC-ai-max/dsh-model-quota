@@ -4,12 +4,23 @@ import vm from 'node:vm'
 const source = readFileSync(process.argv[2], 'utf8')
 
 let captured = null
+let reloads = 0
+const sessionStore = new Map()
+const sessionStorageStub = {
+  getItem: (key) => (sessionStore.has(key) ? sessionStore.get(key) : null),
+  setItem: (key, value) => { sessionStore.set(key, String(value)) },
+  removeItem: (key) => { sessionStore.delete(key) },
+}
 const window = {
   __ModuleLoader__: {
     load: (definition) => { captured = definition },
   },
+  sessionStorage: sessionStorageStub,
 }
-const sandbox = { window, console, Date, Math, Number, String, Object, Array, JSON, Intl, document: undefined }
+const sandbox = {
+  window, console, Date, Math, Number, String, Object, Array, JSON, Intl, document: undefined,
+  location: { reload: () => { reloads += 1 } },
+}
 sandbox.globalThis = sandbox
 vm.runInNewContext(source, sandbox, { filename: 'client.js' })
 
@@ -39,7 +50,8 @@ const plugin = factory((name) => {
 
 const components = {}
 const ctx = {
-  locale: { register: () => {} },
+  effect: (fn) => fn(),
+  locale: { register: () => () => {} },
   slots: {
     inject: (name, fn) => fn(),
     register: (options, component) => { components[options.name + ':' + options.id] = component },
@@ -71,7 +83,11 @@ const MESSAGES = {
   costLabel: '费用', hitLabel: '命中', answerUnpriced: '未定价',
   answerCostLine: '本回答费用 {cost}', answerHitLine: '缓存命中 {percent}%',
   answerHitUnknown: '无缓存命中数据', answerRouteLine: '计费时段：{period} · {model}',
+  answerRouteMixedLine: '计费时段：按每步实际时段计价 · {model}',
   answerEstimateLine: '多模型：按最贵的 {model} 估算上限',
+  answerSubLine: '其中子代理 {turns} 轮：{cost} · 命中 {percent}%',
+  answerPartialLine: '部分模型未定价，费用只含已定价模型',
+  spendSubTurns: '含 {turns} 轮子代理',
   cacheLow: '命中偏低', cacheLowHint: '命中 {percent}% 低于 {threshold}%', cacheSaving: '可省 {amount}',
 }
 const t = (key, params) => {
@@ -229,6 +245,112 @@ check('six provider rows', classes.filter((name) => name.split(' ').includes('mq
   const flat4 = texts4.join(' | ')
   check('multi-model turn shows a bound', flat4.includes('≈'), flat4)
   check('multi-model title names the estimate', String(tree4.props.title).includes('估算上限'), tree4.props.title)
+}
+
+// Fifth render: the Host's session-log record (including subagent turns)
+// supersedes the browser snapshot for cost and cache-hit.
+{
+  const row = components['conversation.chat.turnTail:model-quota-answer-cost']
+  stateIndex = 0
+  statePlan = [undefined, {
+    turn: 5,
+    at: 1798129303725,
+    startAt: 1798127501705,
+    usage: { uncachedInputTokens: 997132, cacheReadTokens: 29854720, cacheWriteTokens: 0, outputTokens: 158347, totalTokens: 31010199 },
+    models: ['deepseek-flash'],
+    cost: 2.4,
+    currency: 'CNY',
+    unpriced: 0,
+    peak: false,
+    subTurns: 4,
+    subSessions: 4,
+    subUsage: { uncachedInputTokens: 100547, cacheReadTokens: 1435264, cacheWriteTokens: 0, outputTokens: 26214, totalTokens: 1562025 },
+    subModels: [],
+    subCost: 0.891,
+    subCurrency: 'CNY',
+  }]
+  const tree5 = row({
+    t,
+    turn: { turn: 5 },
+    sessionId: 'session-x',
+    useChat: () => '1~1700000000000~turn~0~0~0~0~0~deepseek-flash',
+  })
+  const texts5 = []
+  const classes5 = []
+  const walk5 = (node) => {
+    if (node === null || node === undefined || node === false) return
+    if (typeof node === 'string' || typeof node === 'number') { texts5.push(String(node)); return }
+    if (Array.isArray(node)) { node.forEach(walk5); return }
+    if (typeof node === 'object' && node.props !== undefined) {
+      if (typeof node.props.className === 'string') classes5.push(node.props.className)
+      walk5(node.children)
+    }
+  }
+  walk5(tree5)
+  const flat5 = texts5.join(' | ')
+  check('host record supplies the answer cost', flat5.includes('¥2.4'), flat5)
+  check('host record supplies the cache-hit share', flat5.includes('96.8%'), flat5)
+  check('host title names the subagent turns', String(tree5.props.title).includes('其中子代理 4 轮') && String(tree5.props.title).includes('¥0.891'), tree5.props.title)
+  check('host title uses the recorded billing window', String(tree5.props.title).includes('计费时段：谷时 · deepseek-flash'), tree5.props.title)
+  check('host title has no snapshot estimate', !String(tree5.props.title).includes('估算上限'), tree5.props.title)
+}
+
+// Hot reload: the locale dictionaries belong to the activation as an effect,
+// so a client-half reload can register them again instead of failing as a
+// duplicate. Leftover dictionaries from an older build ask for one page reload.
+{
+  const locales = new Map()
+  const disposers = []
+  const lifecycle = {
+    effect: (fn) => {
+      const dispose = fn()
+      if (typeof dispose === 'function') disposers.push(dispose)
+      return dispose
+    },
+    locale: {
+      register: (ns, dict) => {
+        if (locales.has(ns)) throw new Error('locale namespace "' + ns + '" already has locale "zh"')
+        locales.set(ns, dict)
+        return () => { locales.delete(ns) }
+      },
+    },
+    slots: { inject: () => {}, register: () => () => {} },
+  }
+  plugin.apply(lifecycle)
+  check('the locale dictionaries are owned by an effect', locales.has('dsh-model-quota') && disposers.length === 1, String(disposers.length))
+  for (const dispose of disposers) dispose()
+  check('teardown releases the locale dictionaries', locales.size === 0, String(locales.size))
+  plugin.apply(lifecycle)
+  check('a reload registers the dictionaries again', locales.size === 1, String(locales.size))
+
+  // A leftover registration from an older build: one reload is requested and
+  // remembered for the tab so the retry cannot loop.
+  const staleLocales = new Map([['dsh-model-quota', {}]])
+  let staleDisposers = 0
+  const stale = {
+    effect: (fn) => { staleDisposers += 1; return fn() },
+    locale: {
+      register: (ns, dict) => {
+        if (staleLocales.has(ns)) throw new Error('locale namespace "' + ns + '" already has locale "zh"')
+        staleLocales.set(ns, dict)
+        return () => {}
+      },
+    },
+    slots: { inject: () => {}, register: () => () => {} },
+  }
+  reloads = 0
+  sessionStore.clear()
+  plugin.apply(stale)
+  check('leftover dictionaries ask the page for one reload', reloads === 1, String(reloads))
+  check('the reload request is remembered for this tab', sessionStore.get('dsh-model-quota:locale-reload') === '1', String(sessionStore.get('dsh-model-quota:locale-reload')))
+  let secondError = null
+  try { plugin.apply(stale) } catch (error) { secondError = error }
+  check('a repeated leftover failure is not reloaded again', reloads === 1 && secondError !== null, String(reloads))
+  sessionStore.clear()
+  staleLocales.clear()
+  staleDisposers = 0
+  plugin.apply(stale)
+  check('the clean page registers after the reload', staleLocales.size === 1 && sessionStore.size === 0, String(staleLocales.size))
 }
 
 console.log(failures.length === 0 ? '\nALL PASS' : `\n${failures.length} FAILED`)

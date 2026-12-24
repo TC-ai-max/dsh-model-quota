@@ -12,6 +12,7 @@ window.__ModuleLoader__.load({
     const React = require('react')
 
 const NS = 'dsh-model-quota'
+const LOCALE_RELOAD_KEY = 'dsh-model-quota:locale-reload'
 
 const MESSAGES = {
   zh: {
@@ -59,7 +60,10 @@ const MESSAGES = {
     answerHitLine: '缓存命中 {percent}%（{hit} / 输入 {input} tokens，输出 {output} tokens）',
     answerHitUnknown: '无缓存命中数据',
     answerRouteLine: '计费时段：{period} · {model}',
+    answerRouteMixedLine: '计费时段：按每步实际时段计价 · {model}',
     answerEstimateLine: '多模型轮次：按最贵的 {model} 估算上限',
+    answerSubLine: '其中子代理 {turns} 轮：{cost} · 命中 {percent}%',
+    answerPartialLine: '部分模型未定价，费用只含已定价模型',
     answerUnpriced: '未定价',
     cacheLow: '命中偏低',
     cacheLowHint: '缓存命中 {percent}% 低于 {threshold}%：前缀不稳定、上下文被裁剪、系统提示变动都会拉低命中',
@@ -75,6 +79,7 @@ const MESSAGES = {
     spendMonth: '本月 {amount}',
     spendEmpty: '还没有本地消费记录，回答一次后开始累计',
     spendTurns: '{turns} 次回答',
+    spendSubTurns: '含 {turns} 轮子代理',
     daysLeft: '预计还能用 {days} 天（近 3 日均耗 {amount}）',
     daysLeftFlat: '近 3 日几乎无消费，暂不估算可用天数',
     advicePeakSoon: '{duration}后进入峰时，长任务现在跑更划算',
@@ -127,7 +132,10 @@ const MESSAGES = {
     answerHitLine: 'Cache hit {percent}% ({hit} / {input} input tokens, {output} output tokens)',
     answerHitUnknown: 'No cache-hit data',
     answerRouteLine: 'Billing window: {period} · {model}',
+    answerRouteMixedLine: 'Billing window: priced per step at its actual window · {model}',
     answerEstimateLine: 'Multi-model turn: upper bound at the priciest model {model}',
+    answerSubLine: '{turns} subagent turns included: {cost} · {percent}% hit',
+    answerPartialLine: 'Some models are unpriced; cost covers priced models only',
     answerUnpriced: 'Unpriced',
     cacheLow: 'Low hit',
     cacheLowHint: 'Cache hit {percent}% is below {threshold}%: an unstable prefix, trimmed context or changed system prompt all lower it',
@@ -143,6 +151,7 @@ const MESSAGES = {
     spendMonth: 'This month {amount}',
     spendEmpty: 'No local spend yet; the first answer starts the ledger',
     spendTurns: '{turns} answers',
+    spendSubTurns: '{turns} subagent turns',
     daysLeft: 'About {days} days left (avg {amount}/day over 3 days)',
     daysLeftFlat: 'Little spending in 3 days; no estimate',
     advicePeakSoon: 'Peak starts in {duration}; start long runs now',
@@ -244,6 +253,7 @@ const MODEL_ALIASES = {
   'deepseek-v4-pro-0813': 'deepseek-v4-pro',
 }
 const SPEND_ROUTE = '/dsh-model-quota/spend'
+const SESSION_ROUTE = '/dsh-model-quota/session'
 const ANSWER_CSS = `
 .mq-answer{display:flex;align-items:center;gap:5px;min-width:0;margin-bottom:-10px;font-size:10px;line-height:1.4;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums}
 .mq-answer-label{opacity:.72}
@@ -325,6 +335,47 @@ function loadPricing() {
     .catch(() => pricingCache)
     .finally(() => { pricingRequest = null })
   return pricingRequest
+}
+
+/*
+ * Session-log costs come from the Host, which can see every turn — including
+ * subagents. One request is shared by all answer rows of a Session; a row that
+ * mounts before the Host has flushed its turn retries a few times.
+ */
+const sessionCostCache = new Map()
+
+function loadSessionCosts(sessionId) {
+  const key = String(sessionId)
+  let entry = sessionCostCache.get(key)
+  if (entry === undefined) {
+    entry = { data: null, at: 0, failedAt: 0, inflight: null }
+    sessionCostCache.set(key, entry)
+  }
+  const now = Date.now()
+  if (entry.data !== null && now - entry.at < 8000) return Promise.resolve(entry.data)
+  if (entry.data === null && now - entry.failedAt < 30000) return Promise.resolve(null)
+  if (entry.inflight !== null) return entry.inflight
+  if (typeof fetch !== 'function') return Promise.resolve(entry.data)
+  entry.inflight = fetch(SESSION_ROUTE + '?session=' + encodeURIComponent(key), {
+    headers: { 'x-dsh-model-quota': '1', accept: 'application/json' },
+    cache: 'no-store',
+  })
+    .then((response) => (response.ok ? response.json() : null))
+    .then((body) => {
+      if (body !== null && typeof body === 'object' && body.turns !== null && typeof body.turns === 'object') {
+        entry.data = body
+        entry.at = Date.now()
+      } else {
+        entry.failedAt = Date.now()
+      }
+      return entry.data
+    })
+    .catch(() => {
+      entry.failedAt = Date.now()
+      return entry.data
+    })
+    .finally(() => { entry.inflight = null })
+  return entry.inflight
 }
 
 function priceFor(pricing, model) {
@@ -514,7 +565,9 @@ function TurnCostRow(props) {
   const owner = props.turn
   const turn = owner !== null && typeof owner === 'object' ? owner.turn : owner
   const useChat = typeof props.useChat === 'function' ? props.useChat : null
+  const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
   const [pricing, setPricing] = React.useState(pricingCache)
+  const [hostTurn, setHostTurn] = React.useState(null)
   let key = ''
   let failure = null
   if (useChat !== null) {
@@ -529,6 +582,32 @@ function TurnCostRow(props) {
     loadPricing().then((value) => { if (alive && value !== pricingCache) setPricing(value) })
     return () => { alive = false }
   }, [])
+  // Ask the Host for the authoritative per-turn cost of this Session. Its log
+  // already holds every subagent turn, which the browser snapshot never sees.
+  React.useEffect(() => {
+    if (sessionId.length === 0) return undefined
+    let alive = true
+    let attempt = 0
+    let timer = null
+    const load = () => {
+      loadSessionCosts(sessionId).then((body) => {
+        if (!alive) return
+        const record = body !== null && body.turns !== null && typeof body.turns === 'object'
+          ? body.turns[String(turn)] ?? null
+          : null
+        if (record !== null) { setHostTurn(record); return }
+        if (attempt < 3) {
+          attempt += 1
+          timer = setTimeout(load, 1000)
+        }
+      })
+    }
+    load()
+    return () => {
+      alive = false
+      if (timer !== null) clearTimeout(timer)
+    }
+  }, [sessionId, turn, key])
   React.useEffect(() => {
     if (document.querySelector('style[data-dsh-model-quota-answer]') !== null) return undefined
     const style = document.createElement('style')
@@ -539,17 +618,35 @@ function TurnCostRow(props) {
   }, [])
   const parts = typeof key === 'string' && key.length > 0 ? key.split('~') : []
   const found = Number(parts[0]) === 1
-  const atMs = Number(parts[1]) || 0
+  const snapshotAtMs = Number(parts[1]) || 0
   const source = parts[2] ?? 'none'
-  const usage = {
+  const snapshotUsage = {
     uncachedInputTokens: Number(parts[3]) || 0,
     cacheReadTokens: Number(parts[4]) || 0,
     cacheWriteTokens: Number(parts[5]) || 0,
     outputTokens: Number(parts[6]) || 0,
     totalTokens: Number(parts[7]) || 0,
   }
-  const modelList = (parts[8] ?? '').split(';').filter((entry) => entry.length > 0)
-  const hasUsage = source !== 'none'
+  const snapshotModels = (parts[8] ?? '').split(';').filter((entry) => entry.length > 0)
+  const snapshotHasUsage = source !== 'none'
+  // The Host's session-log record (when available) supersedes the snapshot:
+  // its usage and cost already include every subagent turn of this answer.
+  const host = hostTurn !== null && typeof hostTurn === 'object'
+    && hostTurn.usage !== null && typeof hostTurn.usage === 'object' ? hostTurn : null
+  const usage = host !== null ? {
+    uncachedInputTokens: Number(host.usage.uncachedInputTokens) || 0,
+    cacheReadTokens: Number(host.usage.cacheReadTokens) || 0,
+    cacheWriteTokens: Number(host.usage.cacheWriteTokens) || 0,
+    outputTokens: Number(host.usage.outputTokens) || 0,
+    totalTokens: Number(host.usage.totalTokens) || 0,
+  } : snapshotUsage
+  const modelList = host !== null && Array.isArray(host.models)
+    ? host.models.filter((entry) => typeof entry === 'string' && entry.length > 0)
+    : snapshotModels
+  const hasUsage = host !== null || snapshotHasUsage
+  const atMs = host !== null && Number.isFinite(Number(host.at)) && Number(host.at) > 0
+    ? Number(host.at)
+    : snapshotAtMs
   let model = null
   for (let index = modelList.length - 1; index >= 0; index -= 1) {
     if (priceFor(pricing, modelList[index]) !== null) { model = modelList[index]; break }
@@ -557,15 +654,29 @@ function TurnCostRow(props) {
   const at = atMs || Date.now()
   // More than one routed model means the Host never says which tokens went
   // where, so price the turn at its most expensive model and mark it as ≈.
-  const estimated = hasUsage && modelList.length > 1
-  const exact = hasUsage && model !== null ? costOf(usage, model, at, pricing) : null
-  const estimate = estimated ? estimateOf(usage, modelList, at, pricing) : null
-  const cost = estimated ? (estimate ?? exact) : exact
-  const shownModel = estimated && estimate !== null ? estimate.model : model
+  let estimated = false
+  let estimate = null
+  let cost = null
+  let shownModel = null
+  let partial = false
+  if (host !== null) {
+    if (host.cost !== null && host.cost !== undefined && Number.isFinite(Number(host.cost))) {
+      cost = { amount: Number(host.cost), currency: host.currency === 'USD' ? 'USD' : 'CNY' }
+    }
+    partial = Number(host.unpriced) > 0
+    shownModel = modelList.length <= 1 ? (modelList[0] ?? model) : modelList.join(' + ')
+  } else {
+    estimated = snapshotHasUsage && modelList.length > 1
+    const exact = snapshotHasUsage && model !== null ? costOf(usage, model, at, pricing) : null
+    estimate = estimated ? estimateOf(usage, modelList, at, pricing) : null
+    cost = estimated ? (estimate ?? exact) : exact
+    shownModel = estimated && estimate !== null ? estimate.model : model
+  }
+  const approximate = estimated || partial
   const percent = hasUsage ? hitShare(usage) : null
   const costText = cost === null
     ? (hasUsage ? t('answerUnpriced') : t('dash'))
-    : (estimated ? '≈ ' : '') + formatCost(cost.amount, cost.currency)
+    : (approximate ? '≈ ' : '') + formatCost(cost.amount, cost.currency)
   const hitText = percent === null ? t('dash') : percent.toFixed(1).replace(/\.0$/, '') + '%'
   const inputTokens = usage.uncachedInputTokens + usage.cacheReadTokens + usage.cacheWriteTokens
   const warnBelow = clampUnit(cacheWarnBelow, 0.6) * 100
@@ -574,7 +685,9 @@ function TurnCostRow(props) {
   // Record this answer once. sessionStorage stops a remount from posting again;
   // the Host deduplicates by id even when storage is unavailable.
   React.useEffect(() => {
-    if (!hasUsage || cost === null) return
+    // With a Host session-log record the ledger is no longer the source of
+    // truth; posting the snapshot estimate would only add a wrong entry.
+    if (host !== null || !hasUsage || cost === null) return
     const at = atMs || Date.now()
     const id = sessionKey() + ':' + turn + ':' + Math.round(cost.amount * 1e8)
     try {
@@ -601,14 +714,26 @@ function TurnCostRow(props) {
         output: usage.outputTokens,
       }),
     }).catch(() => {})
-  }, [cost === null ? '' : cost.amount, turn, atMs, hasUsage, shownModel, estimated])
+  }, [cost === null ? '' : cost.amount, turn, atMs, hasUsage, shownModel, estimated, host === null])
   const titleLines = []
   if (cost === null) {
     if (hasUsage) titleLines.push(t('answerUnpriced'))
+    if (partial) titleLines.push(t('answerPartialLine'))
   } else {
-    titleLines.push(t('answerCostLine', { cost: (estimated ? '≈ ' : '') + formatCost(cost.amount, cost.currency) }))
+    titleLines.push(t('answerCostLine', { cost: (approximate ? '≈ ' : '') + formatCost(cost.amount, cost.currency) }))
+    if (partial) titleLines.push(t('answerPartialLine'))
     if (estimated && estimate !== null) {
       titleLines.push(t('answerEstimateLine', { model: estimate.model }))
+    }
+    if (host !== null && Number(host.subTurns) > 0) {
+      const subUsage = host.subUsage !== null && typeof host.subUsage === 'object' ? host.subUsage : null
+      const subPercent = subUsage !== null ? hitShare(subUsage) : null
+      const subAmount = host.subCost === null || host.subCost === undefined ? NaN : Number(host.subCost)
+      titleLines.push(t('answerSubLine', {
+        turns: Math.round(Number(host.subTurns) || 0),
+        cost: Number.isFinite(subAmount) ? formatCost(subAmount, host.subCurrency === 'USD' ? 'USD' : 'CNY') : t('dash'),
+        percent: subPercent === null ? t('dash') : subPercent.toFixed(1).replace(/\.0$/, ''),
+      }))
     }
   }
   if (percent === null) titleLines.push(t('answerHitUnknown'))
@@ -625,13 +750,19 @@ function TurnCostRow(props) {
   if (saving !== null && cost !== null) titleLines.push(t('cacheSaving', {
     amount: formatCost(saving, cost.currency),
   }))
-  if (shownModel !== null) titleLines.push(t('answerRouteLine', {
-    period: isPeakAt(at) ? t('peak') : t('offPeak'),
-    model: shownModel,
-  }))
+  if (shownModel !== null) {
+    if (host !== null && host.peak === null) {
+      titleLines.push(t('answerRouteMixedLine', { model: shownModel }))
+    } else {
+      const period = host !== null && typeof host.peak === 'boolean'
+        ? (host.peak ? t('peak') : t('offPeak'))
+        : (isPeakAt(at) ? t('peak') : t('offPeak'))
+      titleLines.push(t('answerRouteLine', { period, model: shownModel }))
+    }
+  }
   if (failure !== null) titleLines.push('mq: ' + failure)
   else if (useChat === null) titleLines.push('mq: slot has no useChat')
-  else if (!found) titleLines.push('mq: turn tail not found')
+  else if (!found && host === null) titleLines.push('mq: turn tail not found')
   else if (!hasUsage) titleLines.push('mq: no token usage on this turn')
   const title = titleLines.filter((line) => line.length > 0).join(' · ')
   return React.createElement('div', {
@@ -1104,6 +1235,7 @@ function QuotaAction(props) {
               }, model.model + ' · ' + formatMoney(model.amount, model.currency)))),
           React.createElement('div', { className: 'mq-spend-meta' },
             t('spendTurns', { turns: spend.turns })
+            + (Number(spend.subagentTurns) > 0 ? ' · ' + t('spendSubTurns', { turns: spend.subagentTurns }) : '')
             + daysLeftLines.map((line) => ' · ' + line).join('')),
         ),
     ),
@@ -1166,7 +1298,35 @@ function QuotaAction(props) {
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
-        ctx.locale.register(NS, MESSAGES)
+        // The dictionaries belong to this activation: own them by an effect so
+        // an in-place reload (HMR, profile recomposition) releases them first.
+        // A bare register would leave them behind and the next activation
+        // would be rejected as a duplicate.
+        try {
+          ctx.effect(() => ctx.locale.register(NS, MESSAGES), 'model-quota: locale dictionaries')
+        } catch (error) {
+          const message = error !== null && error !== undefined && typeof error.message === 'string' ? error.message : String(error)
+          if (message.includes('already has locale')) {
+            // An earlier build registered the dictionaries without an owning
+            // effect. The page is the only thing that can clear that leftover
+            // registry, so ask it for one clean reload.
+            let attempted = false
+            try {
+              attempted = window.sessionStorage.getItem(LOCALE_RELOAD_KEY) === '1'
+              if (!attempted) {
+                window.sessionStorage.setItem(LOCALE_RELOAD_KEY, '1')
+                location.reload()
+                return
+              }
+            } catch (storageError) {
+              // Without storage a reload retry could loop; report the failure.
+            }
+          }
+          throw error
+        }
+        try { window.sessionStorage.removeItem(LOCALE_RELOAD_KEY) } catch (storageError) {
+          // Storage is optional; a failed remove only costs one guarded reload.
+        }
         ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
           name: 'sidebar.footer.action',
           id: 'model-quota',

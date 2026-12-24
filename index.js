@@ -21,9 +21,11 @@
 import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { createSessionCostStore } from './session-costs.js'
 
 const ROUTE = '/dsh-model-quota/status'
 const SPEND_ROUTE = '/dsh-model-quota/spend'
+const SESSION_ROUTE = '/dsh-model-quota/session'
 const DEFAULT_POLL_MS = 30_000
 const DEFAULT_CACHE_MS = 10_000
 const DEFAULT_LOW_THRESHOLD = 10
@@ -42,7 +44,7 @@ const SPEND_MAX_LINES = 20_000
 const SPEND_MAX_IDS = 4_000
 const SPEND_MAX_BODY = 8_192
 const REQUEST_TIMEOUT_MS = 9_000
-const USER_AGENT = 'dsh-model-quota/1.4.0'
+const USER_AGENT = 'dsh-model-quota/1.5.0'
 
 /**
  * DeepSeek list prices in CNY per million tokens at peak hours, from the
@@ -1207,6 +1209,15 @@ function apply(ctx, config = {}) {
   // same applies when the auto price table lands.
   const spend = createSpendStore(config, invalidate)
   const pricingUpdater = createPricingUpdater(config, pricing, invalidate)
+  // Session-log accounting supersedes the browser-posted ledger whenever the
+  // Host has a sessionPersistence service: it sees every turn (including
+  // subagents and turns rendered by another window) without the browser.
+  const sessionCosts = createSessionCostStore({
+    resolvePersistence: () => {
+      try { return ctx.get('sessionPersistence') ?? null } catch (error) { return null }
+    },
+    pricing: () => pricingUpdater.table(),
+  })
 
   const collect = async () => {
     const tasks = [
@@ -1226,9 +1237,14 @@ function apply(ctx, config = {}) {
     const providers = settled.filter((provider) => provider !== null && provider !== undefined)
     let ledger = null
     try {
-      ledger = await spend.summary(Date.now(), spendDays)
+      const fromSessions = await sessionCosts.summary(Date.now(), spendDays)
+      ledger = fromSessions !== null ? fromSessions : await spend.summary(Date.now(), spendDays)
     } catch (error) {
-      ledger = { error: messageOf(error), turns: 0, currencies: {}, burn: {}, daily: [], models: [] }
+      try {
+        ledger = await spend.summary(Date.now(), spendDays)
+      } catch (fallbackError) {
+        ledger = { error: messageOf(fallbackError), turns: 0, currencies: {}, burn: {}, daily: [], models: [] }
+      }
     }
     return {
       generatedAt: new Date().toISOString(),
@@ -1289,6 +1305,34 @@ function apply(ctx, config = {}) {
       }
     },
   }), 'model-quota: status route')
+
+  /*
+   * Per-answer cost for one Session, rebuilt from its durable log and with
+   * every subagent turn folded into the parent turn that spawned it. The
+   * browser only knows the main-agent snapshot, so it asks here for `sessionId`
+   * (a slot prop) rather than trying to sum subagents itself.
+   */
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: SESSION_ROUTE,
+    resource: async (request) => {
+      const json = (status, body) => new Response(JSON.stringify(body), {
+        status,
+        headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+      })
+      if (request.headers.get('x-dsh-model-quota') !== '1') return json(403, { error: 'forbidden' })
+      const url = new URL(request.url)
+      const id = url.searchParams.get('session') ?? url.searchParams.get('id') ?? ''
+      if (id.length === 0 || id.length > 240) return json(400, { error: 'missing-session' })
+      try {
+        const value = await sessionCosts.sessionTurns(id)
+        if (value === null) return json(503, { error: 'sessions-unavailable' })
+        return json(200, value)
+      } catch (error) {
+        return json(500, { error: 'session-costs-unavailable', message: messageOf(error) })
+      }
+    },
+  }), 'model-quota: session cost route')
 
   /*
    * One record per finished answer. The browser computes the amount because it
